@@ -9,6 +9,7 @@ set -euo pipefail
     npm run generate-types
 
     cd ../../
+    mkdir -p apps/finicky/src/assets
     cp packages/config-api/dist/finickyConfigAPI.js apps/finicky/src/assets/finickyConfigAPI.js
 )
 

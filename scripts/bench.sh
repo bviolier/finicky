@@ -9,6 +9,7 @@ echo "==> Building and testing config-api (Vitest)..."
     cd "${ROOT_DIR}/packages/config-api"
     npm run build
     npm test -- --run
+    mkdir -p "${ROOT_DIR}/apps/finicky/src/assets"
     cp dist/finickyConfigAPI.js "${ROOT_DIR}/apps/finicky/src/assets/finickyConfigAPI.js"
 )
 
