@@ -12,7 +12,6 @@ import {
   BrowserConfig,
   BrowserConfigStrict,
   AppType,
-  HandlerRule,
 } from "./configSchema";
 import * as utilities from "./utilities";
 import { matchWildcard } from "./wildcard";
@@ -80,23 +79,11 @@ export function getOption<T, K extends keyof Config["options"]>(
     : defaultValue;
 }
 
-export function getConfigState(config: Config) {
-  return {
-    handlers: config.handlers?.length || 0,
-    rewrites: config.rewrite?.length || 0,
-    defaultBrowser:
-      resolveBrowser(config.defaultBrowser, new URL("https://example.com"), {
-        opener: null,
-      })?.name || "None",
-  };
-}
-
 export function openUrl(
   urlString: string,
   opener: ProcessInfo | null,
   originalUrlString: string | null,
-  config: object,
-  extraHandlers?: HandlerRule[]
+  config: object
 ) {
   try {
     if (!validateConfig(config)) {
@@ -132,16 +119,6 @@ export function openUrl(
 
       if (config.handlers) {
         for (const handler of config.handlers) {
-          if (isMatch(handler.match, url, options, urlHref)) {
-            return {
-              browser: resolveBrowser(handler.browser, url, options, urlHref),
-            };
-          }
-        }
-      }
-
-      if (extraHandlers && extraHandlers.length > 0) {
-        for (const handler of extraHandlers) {
           if (isMatch(handler.match, url, options, urlHref)) {
             return {
               browser: resolveBrowser(handler.browser, url, options, urlHref),

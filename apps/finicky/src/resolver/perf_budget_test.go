@@ -7,21 +7,12 @@ import (
 	"time"
 
 	. "finicky/resolver"
-	"finicky/rules"
 )
 
 // TestPerformanceBudgets_ResolveURL enforces strict production latency budgets
 // (built without -race so race-detector instrumentation doesn't distort Goja timings).
 func TestPerformanceBudgets_ResolveURL(t *testing.T) {
 	vm := buildLargeConfigVM(t, 50)
-	SetCachedRules(rules.RulesFile{
-		DefaultBrowser: "Safari",
-		Rules: []rules.Rule{
-			{Match: []string{"*linear.app/*"}, Browser: "Google Chrome", Profile: "Work"},
-		},
-	})
-	t.Cleanup(func() { SetCachedRules(rules.RulesFile{}) })
-
 	opener := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app"}
 
 	// Warm up wildcard RegExp cache

@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Exit on error
-set -e
+set -euo pipefail
 
 # Build config-api
 (
@@ -13,33 +12,25 @@ set -e
     cp packages/config-api/dist/finickyConfigAPI.js apps/finicky/src/assets/finickyConfigAPI.js
 )
 
-# Build finicky-ui
-(
-    cd packages/finicky-ui
-    npm run build
-
-    cd ../../
-    mkdir -p apps/finicky/src/assets/templates
-    cp -r packages/finicky-ui/dist/* apps/finicky/src/assets/templates
-)
-
-# Get build information
-COMMIT_HASH=$(git rev-parse --short HEAD)
-BUILD_DATE=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
-API_HOST=$(cat .env 2>/dev/null | grep API_HOST | cut -d '=' -f 2 || echo "")
-
 copy_assets() {
     local APP_NAME=$1
-    cp packages/config-api/dist/finicky.d.ts apps/finicky/build/${APP_NAME}/Contents/Resources/finicky.d.ts
-    rsync -a --exclude='menu.iconset' apps/finicky/assets/ apps/finicky/build/${APP_NAME}/Contents/
+    cp packages/config-api/dist/finicky.d.ts "apps/finicky/build/${APP_NAME}/Contents/Resources/finicky.d.ts"
+    rsync -a --exclude='menu.iconset' apps/finicky/assets/ "apps/finicky/build/${APP_NAME}/Contents/"
+}
+
+sign_app() {
+    local APP_NAME=$1
+    # Ad-hoc sign the bundle so Info.plist is bound and Identifier=se.johnste.finicky
+    # (required by macOS TCC for Accessibility & App Data permissions).
+    codesign --force --deep --sign - "apps/finicky/build/${APP_NAME}"
 }
 
 build_arch() {
     local ARCH=$1
     local APP_NAME="Finicky-${ARCH}.app"
 
-    mkdir -p apps/finicky/build/${APP_NAME}/Contents/MacOS
-    mkdir -p apps/finicky/build/${APP_NAME}/Contents/Resources
+    mkdir -p "apps/finicky/build/${APP_NAME}/Contents/MacOS"
+    mkdir -p "apps/finicky/build/${APP_NAME}/Contents/Resources"
 
     if [ "$ARCH" = "amd64" ]; then
         export GOARCH=amd64
@@ -54,12 +45,7 @@ build_arch() {
     export CGO_ENABLED=1
     export CC=clang
 
-    go build -C apps/finicky/src \
-        -ldflags \
-        "-X 'finicky/version.commitHash=${COMMIT_HASH}' \
-        -X 'finicky/version.buildDate=${BUILD_DATE}' \
-        -X 'finicky/version.apiHost=${API_HOST}'" \
-        -o ../build/${APP_NAME}/Contents/MacOS/Finicky
+    go build -C apps/finicky/src -o "../build/${APP_NAME}/Contents/MacOS/Finicky"
 }
 
 if [ "${BUILD_UNIVERSAL:-0}" = "1" ]; then
@@ -67,42 +53,43 @@ if [ "${BUILD_UNIVERSAL:-0}" = "1" ]; then
     build_arch amd64
 
     APP_NAME="Finicky.app"
-    mkdir -p apps/finicky/build/${APP_NAME}/Contents/MacOS
-    mkdir -p apps/finicky/build/${APP_NAME}/Contents/Resources
+    mkdir -p "apps/finicky/build/${APP_NAME}/Contents/MacOS"
+    mkdir -p "apps/finicky/build/${APP_NAME}/Contents/Resources"
 
     lipo -create \
         apps/finicky/build/Finicky-arm64.app/Contents/MacOS/Finicky \
         apps/finicky/build/Finicky-amd64.app/Contents/MacOS/Finicky \
-        -output apps/finicky/build/${APP_NAME}/Contents/MacOS/Finicky
+        -output "apps/finicky/build/${APP_NAME}/Contents/MacOS/Finicky"
 
-    lipo -info apps/finicky/build/${APP_NAME}/Contents/MacOS/Finicky
-    copy_assets ${APP_NAME}
+    lipo -info "apps/finicky/build/${APP_NAME}/Contents/MacOS/Finicky"
+    copy_assets "${APP_NAME}"
+    sign_app "${APP_NAME}"
 
-elif [ -n "$BUILD_TARGET_ARCH" ]; then
-    # Single-arch CI build (legacy/fallback)
+elif [ -n "${BUILD_TARGET_ARCH:-}" ]; then
     APP_NAME="Finicky-${BUILD_TARGET_ARCH}.app"
-    build_arch ${BUILD_TARGET_ARCH}
-    copy_assets ${APP_NAME}
+    build_arch "${BUILD_TARGET_ARCH}"
+    copy_assets "${APP_NAME}"
+    sign_app "${APP_NAME}"
 
 else
     # Local build — native arch only
     APP_NAME="Finicky.app"
-    # Rename arch build to plain Finicky.app
-    build_arch arm64
-
-    if [ -d apps/finicky/build/${APP_NAME} ]; then
-        rm -r apps/finicky/build/${APP_NAME}
+    NATIVE_ARCH="$(uname -m)"
+    if [ "$NATIVE_ARCH" = "x86_64" ]; then
+        GO_ARCH="amd64"
+    else
+        GO_ARCH="arm64"
     fi
-    mv apps/finicky/build/Finicky-arm64.app apps/finicky/build/${APP_NAME}
-    copy_assets ${APP_NAME}
 
-    # Ad-hoc sign the bundle so Info.plist is bound and Identifier=se.johnste.finicky
-    # (required by macOS Sequoia/Tahoe TCC for Accessibility & App Data permissions).
-    codesign --force --deep --sign - apps/finicky/build/${APP_NAME}
+    build_arch "${GO_ARCH}"
 
-    # Replace existing app
+    rm -rf "apps/finicky/build/${APP_NAME}"
+    mv "apps/finicky/build/Finicky-${GO_ARCH}.app" "apps/finicky/build/${APP_NAME}"
+    copy_assets "${APP_NAME}"
+    sign_app "${APP_NAME}"
+
     rm -rf /Applications/Finicky.app
-    cp -r apps/finicky/build/Finicky.app /Applications/
+    cp -r "apps/finicky/build/${APP_NAME}" /Applications/
 fi
 
 echo "Build complete ✨"

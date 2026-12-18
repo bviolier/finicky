@@ -434,20 +434,6 @@ func isChromiumProfileDirName(name string) bool {
 	return false
 }
 
-func getAllChromiumProfiles(localStatePath string) []string {
-	profiles, ok := chromiumProfileMap(localStatePath)
-	if !ok {
-		return []string{}
-	}
-
-	names := make([]string, 0, len(profiles))
-	for _, name := range profiles {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
-}
-
 func parseProfiles(localStatePath string, profile string) (string, bool) {
 	profiles, ok := chromiumProfileMap(localStatePath)
 	if !ok {
@@ -484,32 +470,6 @@ func parseProfiles(localStatePath string, profile string) (string, bool) {
 	slog.Warn("Could not find profile in browser profiles.", "Expected profile", profile, "Available profiles", strings.Join(profileNames, ", "))
 
 	return "", false
-}
-
-// GetProfilesForBrowser returns available profile names for a given browser app name or bundle ID.
-// Returns empty slice if browser not in browsers.json, not supported, or profile files are unreadable.
-func GetProfilesForBrowser(identifier string) []string {
-	matchedBrowser := lookupKnownBrowser(identifier)
-	if matchedBrowser == nil {
-		return []string{}
-	}
-
-	homeDir, err := util.UserHomeDir()
-	if err != nil {
-		slog.Info("Error getting home directory", "error", err)
-		return []string{}
-	}
-
-	switch matchedBrowser.Type {
-	case "Chromium":
-		localStatePath := filepath.Join(homeDir, "Library/Application Support", matchedBrowser.ConfigDirRelative, "Local State")
-		return getAllChromiumProfiles(localStatePath)
-	case "Firefox":
-		profilesIniPath := filepath.Join(homeDir, "Library/Application Support", matchedBrowser.ConfigDirRelative, "profiles.ini")
-		return readFirefoxProfileNames(profilesIniPath)
-	default:
-		return []string{}
-	}
 }
 
 // formatCommand returns a properly shell-escaped string representation of the command

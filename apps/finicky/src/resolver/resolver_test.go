@@ -10,46 +10,23 @@ import (
 
 	"finicky/config"
 	. "finicky/resolver"
-	"finicky/rules"
 )
 
-// apiContent reads finickyConfigAPI.js relative to this package directory.
-// go test sets the working directory to the package source directory, so
-// "../assets/..." resolves correctly.
 func apiContent(t *testing.T) []byte {
 	t.Helper()
 	b, err := os.ReadFile("../assets/finickyConfigAPI.js")
 	if err != nil {
-		t.Fatalf("failed to load finickyConfigAPI.js: %v\n(run from apps/finicky/src/resolver/)", err)
+		t.Fatalf("failed to load finickyConfigAPI.js: %v", err)
 	}
 	return b
 }
 
-// jsVM creates a VM from an inline JS config object literal.
-// NewFromScript bypasses esbuild bundling, so we use the legacy var-assignment
-// syntax that the config API accepts directly in goja.
-// The VM is marked as a JS-config VM to exercise the merge path.
 func jsVM(t *testing.T, configObj string) *config.VM {
 	t.Helper()
-	script := "var finickyConfig = " + configObj
+	script := "var finickyConfig = { default: " + configObj + " };"
 	vm, err := config.NewFromScript(apiContent(t), "finickyConfig", script)
 	if err != nil {
 		t.Fatalf("failed to create VM from JS: %v", err)
-	}
-	vm.SetIsJSConfig(true)
-	return vm
-}
-
-// rulesVM creates a VM from a RulesFile (the no-JS-config path).
-func rulesVM(t *testing.T, rf rules.RulesFile) *config.VM {
-	t.Helper()
-	script, err := rules.ToJSConfigScript(rf, "finickyConfig")
-	if err != nil {
-		t.Fatalf("failed to generate JS config from rules: %v", err)
-	}
-	vm, err := config.NewFromScript(apiContent(t), "finickyConfig", script)
-	if err != nil {
-		t.Fatalf("failed to create VM from rules: %v", err)
 	}
 	return vm
 }
@@ -85,132 +62,6 @@ func TestResolveURL_JSConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
 			result, err := ResolveURL(vm, tt.url, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Name != tt.browser {
-				t.Errorf("got %q, want %q", result.Name, tt.browser)
-			}
-		})
-	}
-}
-
-func TestResolveURL_JSONRulesOnly(t *testing.T) {
-	rf := rules.RulesFile{
-		DefaultBrowser: "Firefox",
-		Rules: []rules.Rule{
-			{Match: []string{"*github.com/*"}, Browser: "Google Chrome"},
-			{Match: []string{"https://linear.app/*"}, Browser: "Safari"},
-		},
-	}
-	vm := rulesVM(t, rf)
-
-	tests := []struct {
-		url     string
-		browser string
-	}{
-		{"https://github.com/johnste/finicky", "Google Chrome"},
-		{"https://linear.app/team/issue/123", "Safari"},
-		{"https://example.com", "Firefox"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.url, func(t *testing.T) {
-			result, err := ResolveURL(vm, tt.url, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Name != tt.browser {
-				t.Errorf("got %q, want %q", result.Name, tt.browser)
-			}
-		})
-	}
-}
-
-func TestResolveURL_JSONRulesWithProfile(t *testing.T) {
-	rf := rules.RulesFile{
-		DefaultBrowser: "Safari",
-		Rules: []rules.Rule{
-			{Match: []string{"*github.com/*"}, Browser: "Google Chrome", Profile: "Work"},
-		},
-	}
-	vm := rulesVM(t, rf)
-
-	result, err := ResolveURL(vm, "https://github.com/foo", nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Name != "Google Chrome" {
-		t.Errorf("browser: got %q, want %q", result.Name, "Google Chrome")
-	}
-	if result.Profile != "Work" {
-		t.Errorf("profile: got %q, want %q", result.Profile, "Work")
-	}
-}
-
-// TestResolveURL_MergedJSAndJSON verifies that JS handlers take precedence
-// over JSON rules handlers when both are present.
-func TestResolveURL_MergedJSAndJSON(t *testing.T) {
-	// JS config handles github. jsVM sets IsJSConfig=true so the merge path
-	// is exercised. With no rules cached, _jsonHandlers is [], so finalConfig
-	// is used as-is — JS handlers apply normally.
-	jsConfig := jsVM(t, `({
-		defaultBrowser: "Safari",
-		handlers: [
-			{ match: "*github.com/*", browser: "Firefox" }
-		]
-	})`)
-
-	tests := []struct {
-		url     string
-		browser string
-	}{
-		{"https://github.com/foo", "Firefox"}, // matched by JS handler
-		{"https://example.com", "Safari"},     // falls through to JS default
-	}
-	for _, tt := range tests {
-		t.Run(tt.url, func(t *testing.T) {
-			result, err := ResolveURL(jsConfig, tt.url, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Name != tt.browser {
-				t.Errorf("got %q, want %q", result.Name, tt.browser)
-			}
-		})
-	}
-}
-
-// TestResolveURL_MergedJSAndJSON_WithCachedRules verifies that JSON rules are
-// applied when a JS config is present and cached rules have been seeded
-// (simulating the fix for the startup bug where SetCachedRules was not called
-// when a JS config existed).
-func TestResolveURL_MergedJSAndJSON_WithCachedRules(t *testing.T) {
-	jsConfig := jsVM(t, `({
-		defaultBrowser: "Safari",
-		handlers: [
-			{ match: "*github.com/*", browser: "Firefox" }
-		]
-	})`)
-
-	SetCachedRules(rules.RulesFile{
-		DefaultBrowser: "Safari",
-		Rules: []rules.Rule{
-			{Match: []string{"linear.app/*"}, Browser: "Google Chrome"},
-		},
-	})
-	t.Cleanup(func() { SetCachedRules(rules.RulesFile{}) })
-
-	tests := []struct {
-		url     string
-		browser string
-	}{
-		{"https://github.com/foo", "Firefox"},                // JS handler wins
-		{"https://linear.app/team/issue/1", "Google Chrome"}, // JSON rule applies
-		{"https://example.com", "Safari"},                    // JS default
-	}
-	for _, tt := range tests {
-		t.Run(tt.url, func(t *testing.T) {
-			result, err := ResolveURL(jsConfig, tt.url, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -282,8 +133,6 @@ func TestResolveURL_OpenInBackground(t *testing.T) {
 	}
 }
 
-// The VM is shared by the URL event loop and the REST API (/api/test-url), so
-// concurrent resolutions must not see each other's url/opener globals.
 func TestResolveURL_Concurrent(t *testing.T) {
 	vm := jsVM(t, `({
 		defaultBrowser: "Safari",
@@ -454,7 +303,6 @@ func buildLargeConfigVM(tb testing.TB, handlerCount int) *config.VM {
 	if err != nil {
 		tb.Fatalf("NewFromScript: %v", err)
 	}
-	vm.SetIsJSConfig(true)
 	return vm
 }
 
@@ -480,15 +328,8 @@ func BenchmarkResolveURL_50HandlersHit(b *testing.B) {
 	}
 }
 
-func BenchmarkResolveURL_50HandlersMissMergedJSON(b *testing.B) {
+func BenchmarkResolveURL_50HandlersMiss(b *testing.B) {
 	vm := buildLargeConfigVM(b, 50)
-	SetCachedRules(rules.RulesFile{
-		DefaultBrowser: "Safari",
-		Rules: []rules.Rule{
-			{Match: []string{"*linear.app/*"}, Browser: "Google Chrome", Profile: "Work"},
-		},
-	})
-	defer SetCachedRules(rules.RulesFile{})
 	opener := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app"}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

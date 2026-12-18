@@ -3,11 +3,9 @@ package resolver
 import (
 	"fmt"
 	"log/slog"
-	"sync"
 
 	"finicky/browser"
 	"finicky/config"
-	"finicky/rules"
 	"finicky/shorturl"
 
 	"github.com/dop251/goja"
@@ -21,34 +19,7 @@ type OpenerInfo struct {
 	WindowTitle string `json:"windowTitle,omitempty"`
 }
 
-var (
-	cachedRulesMu    sync.RWMutex
-	cachedRulesFile  rules.RulesFile
-	cachedJSHandlers []map[string]interface{}
-)
-
-// SetCachedRules stores a snapshot of the JSON rules and pre-converts them to
-// JS handler objects so evaluateURL avoids per-click allocations and disk reads.
-func SetCachedRules(rf rules.RulesFile) {
-	handlers := rules.ToJSHandlers(rf.Rules)
-	cachedRulesMu.Lock()
-	cachedRulesFile = rf
-	cachedJSHandlers = handlers
-	cachedRulesMu.Unlock()
-}
-
-func getCachedJSHandlers() []map[string]interface{} {
-	cachedRulesMu.RLock()
-	h := cachedJSHandlers
-	cachedRulesMu.RUnlock()
-	return h
-}
-
 // ResolveURL determines which browser to use for the given URL.
-//
-// vm may be nil (no configuration at all). Whether to merge JSON rules is
-// derived from vm.IsJSConfig().
-//
 // Always returns a non-nil config. Returns a non-nil error only when JS
 // evaluation failed.
 func ResolveURL(vm *config.VM, urlStr string, opener *OpenerInfo, openInBackground bool) (*browser.BrowserConfig, error) {
@@ -98,15 +69,8 @@ func evaluateURL(vm *config.VM, url string, opener *OpenerInfo) (*browser.Browse
 		slog.Debug("No opener detected")
 	}
 
-	var extraHandlers interface{}
-	if vm.IsJSConfig() {
-		if h := getCachedJSHandlers(); len(h) > 0 {
-			extraHandlers = h
-		}
-	}
-
 	var browserResult browser.BrowserResult
-	err = vm.CallOpenURL(resolvedURL, openerArg, originalURL, extraHandlers, func(rt *goja.Runtime, val goja.Value) error {
+	err = vm.CallOpenURL(resolvedURL, openerArg, originalURL, func(rt *goja.Runtime, val goja.Value) error {
 		return extractBrowserResult(rt, val, &browserResult)
 	})
 	if err != nil {

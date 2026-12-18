@@ -3,7 +3,6 @@ package logger
 import (
 	"bytes"
 	"finicky/util"
-	"finicky/window"
 	"fmt"
 	"io"
 	"log/slog"
@@ -54,25 +53,11 @@ var (
 	file     *os.File
 )
 
-// windowWriter implements io.Writer to send logs to the window
-type windowWriter struct{}
-
-func (w *windowWriter) Write(p []byte) (n int, err error) {
-	payload := p
-	if len(payload) > 0 && payload[len(payload)-1] == '\n' {
-		payload = payload[:len(payload)-1]
-	}
-	window.BroadcastSSERaw("log", payload)
-	return len(p), nil
-}
-
-// createHandler creates a slog handler with the given writer
 func createHandler(writer io.Writer) slog.Handler {
 	return slog.NewJSONHandler(writer, &slog.HandlerOptions{
 		Level:     slog.LevelDebug,
 		AddSource: false,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-			// Format time as RFC 3339 with microseconds so JS Date can parse it
 			if a.Key == slog.TimeKey {
 				return slog.Attr{
 					Key:   slog.TimeKey,
@@ -84,17 +69,17 @@ func createHandler(writer io.Writer) slog.Handler {
 	})
 }
 
-// Setup initializes the logger with basic configuration
+// Setup initializes the logger with stdout + bounded startup buffer.
 func Setup() {
 	loggerMu.Lock()
 	memLog = &boundedBuffer{max: maxMemLogBytes}
-	multiWriter := io.MultiWriter(memLog, os.Stdout, &windowWriter{})
+	multiWriter := io.MultiWriter(memLog, os.Stdout)
 	loggerMu.Unlock()
 
 	slog.SetDefault(slog.New(createHandler(multiWriter)))
 }
 
-// SetupFile configures file logging if enabled and releases the temporary
+// SetupFile configures optional file logging and releases the temporary
 // in-memory startup buffer so long-running processes do not leak memory.
 func SetupFile(shouldLog bool) error {
 	slog.Debug("Setting up file logging", "shouldLog", shouldLog)
@@ -111,8 +96,7 @@ func SetupFile(shouldLog bool) error {
 			file = nil
 		}
 		memLog = nil
-		multiWriter := io.MultiWriter(os.Stdout, &windowWriter{})
-		slog.SetDefault(slog.New(createHandler(multiWriter)))
+		slog.SetDefault(slog.New(createHandler(os.Stdout)))
 		return nil
 	}
 
@@ -149,13 +133,12 @@ func SetupFile(shouldLog bool) error {
 		}
 	}
 
-	multiWriter := io.MultiWriter(file, os.Stdout, &windowWriter{})
-	slog.SetDefault(slog.New(createHandler(multiWriter)))
+	slog.SetDefault(slog.New(createHandler(io.MultiWriter(file, os.Stdout))))
 	slog.Info("Log file created", "path", logFile)
 	return nil
 }
 
-// Close properly closes the logger and any open file handles
+// Close properly closes any open log file handle.
 func Close() {
 	slog.Info("Application closed!")
 	loggerMu.Lock()

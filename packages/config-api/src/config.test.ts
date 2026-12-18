@@ -179,28 +179,6 @@ describe("openUrl", () => {
       });
     });
 
-    it("applies extraHandlers after config handlers and before defaultBrowser", () => {
-      const cfg = {
-        defaultBrowser: "Safari",
-        handlers: [{ match: "github.com*", browser: "Firefox" }],
-      };
-      const extra = [
-        { match: "github.com*", browser: "Brave Browser" },
-        { match: "linear.app*", browser: { name: "Google Chrome", profile: "Work" } },
-      ];
-
-      expect(openUrl("https://github.com/org/repo", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
-        name: "Firefox",
-      });
-      expect(openUrl("https://linear.app/team", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
-        name: "Google Chrome",
-        profile: "Work",
-      });
-      expect(openUrl("https://example.com", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
-        name: "Safari",
-      });
-    });
-
     it("preserves originalUrl when a rewrite mutates url in place", () => {
       const cfg = {
         defaultBrowser: "Safari",

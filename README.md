@@ -1,106 +1,168 @@
-<div align="center"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/ab66e6cc-25d1-4f5f-9c98-c742ecb2261f">
-  <img alt="Finicky Logo" height="110" src="https://github.com/user-attachments/assets/067d7619-a2be-49dd-8a4f-5e9a46fa632a">
-</picture>
-<br/><br/>
- <strong>Always open the right browser</strong><br>
-    <br/>
+# Finicky (Slim & Fast Edition)
 
-</div>
+> **Attribution:** This project is derived from **[Finicky](https://github.com/johnste/finicky)** created by **John Sterling** ([@johnste](https://github.com/johnste)), licensed under the [MIT License](LICENSE). Icon designed by [@uetchy](https://github.com/uetchy). All credit for the original Finicky concept, architecture, and configuration API belongs to John Sterling and the original Finicky contributors.
 
-Finicky is a macOS application that allows you to set up rules that decide which browser is opened for every url. With Finicky as your default browser, you can tell it to open Bluesky or Reddit in one browser, and LinkedIn or Google Meet in another.
+A stripped-down, high-performance macOS default-browser router that keeps full `~/.finicky.js` / `~/.finicky.ts` compatibility while removing the GUI/WebView/REST server/Babel/update-checker bloat and fixing the major sources of URL-opening latency.
 
-- Route any URL to your preferred browser with powerful matching rules
-- Automatically edit URLs before opening them (e.g., force HTTPS, remove tracking parameters)
-- Write rules in JavaScript or TypeScript for complete control
-- Create complex routing logic with regular expressions and custom functions
-- Handle multiple browsers and apps with a single configuration
-- Keep your workflow organized by separating work and personal browsing
+---
 
-[![GitHub prerelease](https://badgen.net/github/release/johnste/finicky?color=purple)](https://GitHub.com/johnste/finicky/releases/) ![MIT License](https://badgen.net/github/license/johnste/finicky) ![Finicky v4 release](https://badgen.net/github/milestones/johnste/finicky/6?color=pink)
+## What Changed vs. Upstream Finicky
 
-## Table of Contents
+### Performance Improvements
+- **Instant Chrome/Chromium profile switching (no second Dock icon):** Delivers profile-routed URLs directly over Chromium’s `ProcessSingleton` Unix socket (`SingletonSocket`, ~25 µs) instead of spawning a temporary second ~300 MB Chrome instance via `open -n` (which caused a bouncing second Chrome icon in the Dock and multi-second stalls). Automatically falls back to `open` when the browser isn’t running.
+- **No Accessibility main-thread hangs:** Moves `opener.windowTitle` (`AXUIElement`) lookups off AppKit’s main thread, skips when Accessibility isn’t granted, and caps IPC at **50 ms** (down from macOS’s 6 s × 2 default).
+- **Fixed short-URL resolver:** Strict dot-boundary domain matching (eliminating false positives on normal domains like `chat.co`, `cloud.to`, `flow.ly`), zero-network local unwrapping of Outlook SafeLinks (`safelinks.protection.outlook.com`), no double-timeout `GET` retry after timeouts or auth walls, shared `http.Transport`, and support for `options.urlShorteners: []`.
+- **~60× faster JS rule evaluation:** Caches validated configs (`WeakSet`), compiled wildcard `RegExp`s, precompiled Goja API program, `openUrl` callable, and `url.href` across handler loops; extracts results directly from Goja without JSON round-trips.
+- **Zero reverse-DNS stalls:** Replaces deprecated blocking `NSHost` calls in `finicky.getSystemInfo()` with `gethostname()` + cached `SCDynamicStoreCopyComputerName()`.
+- **Concurrent URL handling & bounded logging:** Buffered channels + concurrent URL dispatch so one slow open never blocks the next; thread-safe 256 KB startup log buffer (no unbounded memory leak).
 
-- [Installation](#installation)
-- [Basic configuration](#basic-configuration)
-- [Configuration](#configuration)
-- [Migrating from Finicky 3](#migrating-from-finicky-3)
+### Removed Noise
+To keep the codebase small, auditable, and fast to build, the following were removed:
+- React settings window (`packages/finicky-ui`), `WKWebView`, local HTTP/SSE REST API (`window/`), and visual JSON rules (`rules/`)
+- Embedded `goja-babel` (~10 MB binary overhead)
+- Upstream update checker (`version/`) and Apple notarization/release scripts
+- Browser context-menu extension (`apps/browser-addon`)
+
+What stays: the macOS menu bar icon (**Edit config** / **Quit** + error badge), live file-watching reload of `~/.finicky.js` / `~/.finicky.ts`, and the full Finicky v4 JavaScript configuration API.
+
+---
 
 ## Installation
 
-- Download from [releases](https://github.com/johnste/finicky/releases)
-- Or install via homebrew: `brew install --cask finicky`
-- Create a JavaScript or TypeScript configuration file at `~/.finicky.js`.  Have a look at the example configuration below, or in the `example-config` folder.
-- Start Finicky (in Applications, or through Spotlight/Alfred/Raycast) and allow it to be set as the default browser. Starting Finicky manually opens the configuration/troubleshooting window. 
+**Prerequisites:** macOS 12+, Go 1.24+, Node 22+, and Xcode Command Line Tools (`xcode-select --install`).
 
-## Basic configuration
+```bash
+# 1. If you were running upstream Finicky, quit it (and uninstall Homebrew cask so upgrades don't overwrite it)
+pkill -x Finicky || true
+brew uninstall --cask finicky 2>/dev/null || true
 
-Here's a short example configuration that can help you get started
+# 2. Clone, install dependencies, build, and install to /Applications/Finicky.app
+git clone https://github.com/bviolier/finicky.git
+cd finicky
+./scripts/install.sh
+./scripts/build.sh
+
+# 3. Launch Finicky (sets itself as default browser on first launch)
+open /Applications/Finicky.app
+```
+
+> **Note for Intel + Apple Silicon universal builds:** Run `BUILD_UNIVERSAL=1 ./scripts/build.sh` to produce `apps/finicky/build/Finicky.app` without overwriting `/Applications/Finicky.app`.
+
+### Chrome Profile Permissions on macOS
+
+If you route by **Chrome profile display names** (e.g. `profile: "Work"` or `profile: "Personal"`), Finicky reads `~/Library/Application Support/Google/Chrome/Local State` to resolve display names to folder names (`Default`, `Profile 1`, etc.). Because local builds are ad-hoc signed, macOS App Data Protection (TCC) may block access until you choose one of:
+
+1. **Grant permission (keeps display names working):** Open **System Settings → Privacy & Security → Full Disk Access**, add `/Applications/Finicky.app`, and restart Finicky (`pkill -x Finicky && open /Applications/Finicky.app`).
+2. **Use profile folder names directly (needs zero permissions):** Check **Profile Path** at `chrome://version` in each Chrome window (e.g. `"Default"`, `"Profile 1"`, `"Profile 6"`) and use that as `profile` in `~/.finicky.js`. Finicky skips `Local State` and delivers directly over Chrome’s `$TMPDIR` `SingletonSocket`.
+
+*(If your config reads `opener.windowTitle`, enable Finicky under **System Settings → Privacy & Security → Accessibility**.)*
+
+---
+
+## Configuration
+
+Create `~/.finicky.js` (or `~/.finicky.ts`, `~/.config/finicky/finicky.js`, or `~/.config/finicky/finicky.ts`):
 
 ```js
 // ~/.finicky.js
+const privateSites = /(^|\.)(x\.com|youtube\.com|youtu\.be|reddit\.com)$/;
+
 export default {
-  defaultBrowser: "Google Chrome",
+  defaultBrowser: {
+    name: "Google Chrome",
+    profile: "Work",
+  },
+  options: {
+    // Keep Finicky running in the background (default: true)
+    keepRunning: true,
+    // Hide the menu bar icon (default: false)
+    hideIcon: false,
+    // Write request logs to ~/Library/Logs/Finicky/ (default: false)
+    logRequests: false,
+    // Customize or disable short-URL expansion (omit for built-in list, [] to disable)
+    // urlShorteners: [],
+  },
   rewrite: [
     {
-      // Redirect all x.com urls to use xcancel.com
-      match: "x.com/*",
+      match: "*example.com*",
       url: (url) => {
-        url.host = "xcancel.com";
+        url.searchParams.delete("utm_source");
         return url;
       },
     },
   ],
   handlers: [
     {
-      // Open all bsky.app urls in Firefox
-      match: "bsky.app/*",
-      browser: "Firefox",
+      match: (url) => privateSites.test(url.hostname),
+      browser: {
+        name: "Google Chrome",
+        profile: "Personal",
+      },
     },
     {
-      // Open google.com and *.google.com urls in Google Chrome
-      match: [
-        "google.com/*", // match google.com urls
-        "*.google.com*", // also match google.com subdomains
-      ],
-      browser: "Google Chrome",
+      match: (_url, { opener }) => opener?.windowTitle?.includes("Acme Corp"),
+      browser: {
+        name: "Google Chrome",
+        profile: "Work",
+      },
+    },
+    {
+      match: "*.github.com/*",
+      browser: "Firefox",
     },
   ],
 };
 ```
 
-See the [configuration](#configuration) for all the features Finicky supports.
+### CLI Flags
 
-## Configuration
+```bash
+/Applications/Finicky.app/Contents/MacOS/Finicky --config /path/to/finicky.js --dry-run
+```
 
-Finicky has extensive support for matching, rewriting and starting browsers or other application that handle urls. See the wiki for the [full configuration documentation](<https://github.com/johnste/finicky/wiki/Configuration-(v4)>) explaining available, APIs and options as well as detail information on how to match on urls.
+- `--config <path>`: Use a custom JS/TS config path.
+- `--dry-run`: Evaluate rules and log the browser command without launching any browser.
 
-- The wiki has some good [configuration ideas](https://github.com/johnste/finicky/wiki/Configuration-ideas).
-- Visit [discussions](https://github.com/johnste/finicky/discussions) to discuss supporting specific apps.
+---
 
-## Migrating from Finicky 3
+## Testing & Benchmarks
 
-Please see the [wiki page](https://github.com/johnste/finicky/wiki/Migrating-from-Finicky-3) for updating info and migrating your configuration
+Run the full Vitest suite, Go race-detector suite, strict latency-budget tests, and Go performance benchmarks:
 
-# Other
+```bash
+./scripts/bench.sh
+```
 
-### Browser extensions
+Or run Go tests only:
 
-Finicky has browser extensions for Chrome and Firefox. They add an "open with Finicky" on links, and alt-clicking links opens them in Finicky directly.
+```bash
+./scripts/test.sh
+```
 
-- [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/finicky/)
-- [Chrome Web Store](https://chromewebstore.google.com/detail/finicky/kcnjhpdfmjcbohngnmobipdllkhnpdbk)
+---
 
-### Building Finicky from source
+## Repository Layout
 
-See [Building Finicky from source](https://github.com/johnste/finicky/wiki/Building-Finicky-from-source)
-
-### Questions
-
-Have any other questions or need help? Please feel free to reach out to me on [Bluesky](https://bsky.app/profile/mejkarsense.se) or post an issue here
+```text
+apps/finicky/
+  assets/          Info.plist and app/menu-bar icons
+  src/
+    main.go/.m     AppKit lifecycle, AppleEvent URL handler, menu bar, event loop
+    browser/       Chromium SingletonSocket IPC, profile cache, open fallback, AppKit activation
+    config/        esbuild bundler, persistent bundle cache, fsnotify watcher, Goja VM
+    resolver/      URL resolution pipeline & latency budget tests
+    shorturl/      Short-URL expander & local Outlook SafeLinks unwrapper
+    util/          Modifier keys, fast system/power info, app-running & AX windowTitle helpers
+    logger/        Structured JSON logger with bounded startup buffer
+packages/
+  config-api/      TypeScript configuration API, wildcard matcher, FinickyURL, type definitions
+scripts/
+  install.sh       Install Node & Go dependencies
+  build.sh         Build & ad-hoc sign Finicky.app
+  test.sh          Run Go tests
+  bench.sh         Run Vitest, Go -race tests, latency budgets, and Go benchmarks
+```
 
 ## License
 
-[MIT](https://raw.githubusercontent.com/johnste/finicky/master/LICENSE)
-
-Icon designed by [@uetchy](https://github.com/uetchy)
+[MIT](LICENSE) — Original work Copyright © John Sterling.

@@ -37,14 +37,9 @@ func getCompiledAPI(apiContent []byte) (*goja.Program, error) {
 }
 
 type VM struct {
-	// mu serializes all use of runtime, which is not safe for concurrent use.
-	// The VM is shared by the URL event loop, the REST API's handlers and the
-	// update checker, so every access must go through Run or a method that
-	// takes mu.
 	mu             sync.Mutex
 	runtime        *goja.Runtime
 	namespace      string
-	isJSConfig     bool
 	openURLFn      goja.Callable
 	finalConfigVal goja.Value
 	cachedOptions  ConfigOptions
@@ -52,23 +47,13 @@ type VM struct {
 
 // ConfigOptions holds the values of all runtime config options.
 type ConfigOptions struct {
-	KeepRunning     bool      `json:"keepRunning"`
-	HideIcon        bool      `json:"hideIcon"`
-	LogRequests     bool      `json:"logRequests"`
-	CheckForUpdates bool      `json:"checkForUpdates"`
-	URLShorteners   *[]string `json:"urlShorteners,omitempty"`
+	KeepRunning   bool      `json:"keepRunning"`
+	HideIcon      bool      `json:"hideIcon"`
+	LogRequests   bool      `json:"logRequests"`
+	URLShorteners *[]string `json:"urlShorteners,omitempty"`
 }
 
-// ConfigState represents the current state of the configuration
-type ConfigState struct {
-	Handlers       int16  `json:"handlers"`
-	Rewrites       int16  `json:"rewrites"`
-	DefaultBrowser string `json:"defaultBrowser"`
-}
-
-// New creates a VM from a JS config file on disk. The resulting VM is marked
-// as a JS-config VM (IsJSConfig() == true).
-// apiContent is the pre-read bytes of finickyConfigAPI.js.
+// New creates a VM from a bundled JS config file on disk.
 func New(apiContent []byte, namespace string, bundlePath string) (*VM, error) {
 	var content []byte
 	if bundlePath != "" {
@@ -78,15 +63,10 @@ func New(apiContent []byte, namespace string, bundlePath string) (*VM, error) {
 			return nil, fmt.Errorf("failed to read file: %v", err)
 		}
 	}
-	vm, err := newFromContent(apiContent, namespace, content)
-	if vm != nil {
-		vm.isJSConfig = true
-	}
-	return vm, err
+	return newFromContent(apiContent, namespace, content)
 }
 
 // NewFromScript creates a VM from an inline JavaScript config string.
-// apiContent is the pre-read bytes of finickyConfigAPI.js.
 func NewFromScript(apiContent []byte, namespace string, script string) (*VM, error) {
 	return newFromContent(apiContent, namespace, []byte(script))
 }
@@ -106,7 +86,6 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 	vm.runtime.Set("self", vm.runtime.GlobalObject())
 	vm.runtime.Set("console", GetConsoleMap())
 
-	slog.Debug("Evaluating API script...")
 	apiProg, err := getCompiledAPI(apiContent)
 	if err != nil {
 		return fmt.Errorf("failed to compile api script: %v", err)
@@ -114,7 +93,6 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 	if _, err := vm.runtime.RunProgram(apiProg); err != nil {
 		return fmt.Errorf("failed to run api script: %v", err)
 	}
-	slog.Debug("Done evaluating API script")
 
 	apiObj := vm.runtime.Get("finickyConfigAPI").ToObject(vm.runtime)
 	userAPI := apiObj.Get("utilities").ToObject(vm.runtime)
@@ -123,12 +101,10 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 		finicky[key] = userAPI.Get(key)
 	}
 
-	// Set system-specific functions
 	finicky["getModifierKeys"] = util.GetModifierKeys
 	finicky["getSystemInfo"] = util.GetSystemInfo
 	finicky["getPowerInfo"] = util.GetPowerInfo
 	finicky["isAppRunning"] = util.IsAppRunning
-
 	vm.runtime.Set("finicky", finicky)
 
 	if len(content) > 0 {
@@ -157,29 +133,26 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 	}
 
 	openURLVal := apiObj.Get("openUrl")
-	if fn, ok := goja.AssertFunction(openURLVal); ok {
-		vm.openURLFn = fn
-	} else {
+	fn, ok := goja.AssertFunction(openURLVal)
+	if !ok {
 		return fmt.Errorf("finickyConfigAPI.openUrl is not a function")
 	}
-
+	vm.openURLFn = fn
 	vm.cachedOptions = vm.readAllConfigOptionsLocked()
 	return nil
 }
 
 func (vm *VM) readAllConfigOptionsLocked() ConfigOptions {
 	defaults := ConfigOptions{
-		KeepRunning:     true,
-		HideIcon:        false,
-		LogRequests:     false,
-		CheckForUpdates: true,
+		KeepRunning: true,
+		HideIcon:    false,
+		LogRequests: false,
 	}
 	script := `({
-		keepRunning:     finickyConfigAPI.getOption('keepRunning',     finalConfig, true),
-		hideIcon:        finickyConfigAPI.getOption('hideIcon',        finalConfig, false),
-		logRequests:     finickyConfigAPI.getOption('logRequests',     finalConfig, false),
-		checkForUpdates: finickyConfigAPI.getOption('checkForUpdates', finalConfig, true),
-		urlShorteners:   finickyConfigAPI.getOption('urlShorteners',   finalConfig, null)
+		keepRunning:   finickyConfigAPI.getOption('keepRunning',   finalConfig, true),
+		hideIcon:      finickyConfigAPI.getOption('hideIcon',      finalConfig, false),
+		logRequests:   finickyConfigAPI.getOption('logRequests',   finalConfig, false),
+		urlShorteners: finickyConfigAPI.getOption('urlShorteners', finalConfig, null)
 	})`
 	val, err := vm.runtime.RunString(script)
 	if err != nil {
@@ -188,10 +161,9 @@ func (vm *VM) readAllConfigOptionsLocked() ConfigOptions {
 	}
 	obj := val.ToObject(vm.runtime)
 	opts := ConfigOptions{
-		KeepRunning:     obj.Get("keepRunning").ToBoolean(),
-		HideIcon:        obj.Get("hideIcon").ToBoolean(),
-		LogRequests:     obj.Get("logRequests").ToBoolean(),
-		CheckForUpdates: obj.Get("checkForUpdates").ToBoolean(),
+		KeepRunning: obj.Get("keepRunning").ToBoolean(),
+		HideIcon:    obj.Get("hideIcon").ToBoolean(),
+		LogRequests: obj.Get("logRequests").ToBoolean(),
 	}
 	if shortenersVal := obj.Get("urlShorteners"); shortenersVal != nil && !goja.IsNull(shortenersVal) && !goja.IsUndefined(shortenersVal) {
 		if exported, ok := shortenersVal.Export().([]interface{}); ok {
@@ -207,90 +179,35 @@ func (vm *VM) readAllConfigOptionsLocked() ConfigOptions {
 	return opts
 }
 
-func (vm *VM) GetConfigState() *ConfigState {
-	vm.mu.Lock()
-	defer vm.mu.Unlock()
-	state, err := vm.runtime.RunString("finickyConfigAPI.getConfigState(finalConfig)")
-	if err != nil {
-		slog.Error("Failed to get config state", "error", err)
-		return nil
-	}
-
-	// Convert the JavaScript object to a Go struct
-	stateObj := state.ToObject(vm.runtime)
-
-	// Extract values from the JavaScript object
-	handlers := stateObj.Get("handlers").ToInteger()
-	rewrites := stateObj.Get("rewrites").ToInteger()
-	defaultBrowser := stateObj.Get("defaultBrowser").String()
-
-	return &ConfigState{
-		Handlers:       int16(handlers),
-		Rewrites:       int16(rewrites),
-		DefaultBrowser: defaultBrowser,
-	}
-}
-
-// IsJSConfig reports whether this VM was built from a JS config file.
-func (vm *VM) IsJSConfig() bool {
-	return vm.isJSConfig
-}
-
-// SetIsJSConfig overrides the JS-config flag. Intended for use in tests.
-func (vm *VM) SetIsJSConfig(v bool) {
-	vm.isJSConfig = v
-}
-
 // GetAllConfigOptions returns the cached runtime config options for this VM.
 // Safe to call on a nil VM — returns defaults in that case.
 func (vm *VM) GetAllConfigOptions() ConfigOptions {
-	defaults := ConfigOptions{
-		KeepRunning:     true,
-		HideIcon:        false,
-		LogRequests:     false,
-		CheckForUpdates: true,
-	}
 	if vm == nil || vm.runtime == nil {
-		return defaults
+		return ConfigOptions{KeepRunning: true}
 	}
 	return vm.cachedOptions
 }
 
 // CallOpenURL invokes the cached finickyConfigAPI.openUrl callable directly
-// without parsing/compiling a JS snippet on every URL open, and passes the
-// resulting goja.Value to parse while holding the VM lock.
+// without parsing/compiling a JS snippet on every URL open.
 func (vm *VM) CallOpenURL(
 	urlStr string,
 	opener interface{},
 	originalURL string,
-	extraHandlers interface{},
 	parse func(*goja.Runtime, goja.Value) error,
 ) error {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 
-	args := make([]goja.Value, 0, 5)
-	args = append(args,
+	res, err := vm.openURLFn(
+		goja.Undefined(),
 		vm.runtime.ToValue(urlStr),
 		vm.runtime.ToValue(opener),
 		vm.runtime.ToValue(originalURL),
 		vm.finalConfigVal,
 	)
-	if extraHandlers != nil {
-		args = append(args, vm.runtime.ToValue(extraHandlers))
-	}
-
-	res, err := vm.openURLFn(goja.Undefined(), args...)
 	if err != nil {
 		return fmt.Errorf("failed to evaluate URL in config: %v", err)
 	}
 	return parse(vm.runtime, res)
-}
-
-// Run calls fn with exclusive access to the underlying goja.Runtime. fn must
-// not keep the runtime or call other VM methods that take the lock.
-func (vm *VM) Run(fn func(*goja.Runtime) error) error {
-	vm.mu.Lock()
-	defer vm.mu.Unlock()
-	return fn(vm.runtime)
 }

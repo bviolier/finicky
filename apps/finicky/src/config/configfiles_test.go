@@ -1,6 +1,8 @@
 package config
 
 import (
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,66 +10,78 @@ import (
 	"time"
 )
 
-func TestBabelTransform_SkipsWhenNoNamedCaptureGroups(t *testing.T) {
+func TestBundleConfig_CacheHitAndInvalidation(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "finicky.js")
-	content := `export default {
-  defaultBrowser: "Safari",
-  handlers: [{ match: /^https:\/\/github\.com\/.*/, browser: "Google Chrome" }]
-};`
-	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
+	content1 := `export default { defaultBrowser: "Safari" };`
+	if err := os.WriteFile(cfgPath, []byte(content1), 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	cfw := &ConfigFileWatcher{}
-	start := time.Now()
-	outPath, err := cfw.babelTransform(cfgPath)
-	elapsed := time.Since(start)
+	cfw := &ConfigFileWatcher{
+		customConfigPath: cfgPath,
+		namespace:        "finickyConfig",
+		cache: &ConfigCache{
+			cachePath: filepath.Join(dir, "cache.json"),
+		},
+	}
+
+	bundle1, resolved1, err := cfw.BundleConfig()
 	if err != nil {
-		t.Fatalf("babelTransform failed: %v", err)
+		t.Fatalf("first BundleConfig failed: %v", err)
 	}
-	if outPath != cfgPath {
-		t.Errorf("expected original path %q when Babel is skipped, got %q", cfgPath, outPath)
+	if resolved1 != cfgPath {
+		t.Errorf("resolved path = %q, want %q", resolved1, cfgPath)
 	}
-	if elapsed > 50*time.Millisecond {
-		t.Errorf("skipping Babel took %v, expected <50ms", elapsed)
+	if _, err := os.Stat(bundle1); err != nil {
+		t.Fatalf("bundle file missing: %v", err)
+	}
+
+	// Second call should hit cache quickly
+	start := time.Now()
+	bundle2, _, err := cfw.BundleConfig()
+	if err != nil {
+		t.Fatalf("second BundleConfig failed: %v", err)
+	}
+	if bundle2 != bundle1 {
+		t.Errorf("expected cached bundle %q, got %q", bundle1, bundle2)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+		t.Errorf("cache hit took %v, expected <20ms", elapsed)
+	}
+
+	// Modify config with future mtime -> cache invalidates and rebundles
+	content2 := `export default { defaultBrowser: "Firefox" };`
+	if err := os.WriteFile(cfgPath, []byte(content2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(cfgPath, future, future)
+
+	bundle3, _, err := cfw.BundleConfig()
+	if err != nil {
+		t.Fatalf("rebundle after edit failed: %v", err)
+	}
+	bundledBytes, err := os.ReadFile(bundle3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bundledBytes) == "" || !containsString(string(bundledBytes), "Firefox") {
+		t.Errorf("expected rebundled output to contain Firefox")
 	}
 }
 
-func TestBabelTransform_TransformsAndCachesNamedCaptureGroups(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "finicky_named.js")
-	content := `export default {
-  defaultBrowser: "Safari",
-  handlers: [{ match: /https:\/\/example\.com\/(?<id>\d+)/, browser: "Google Chrome" }]
-};`
-	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
+func containsString(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && indexOf(haystack, needle) >= 0)
+}
 
-	cfw := &ConfigFileWatcher{}
-	// First call transforms (or hits existing persistent cache)
-	outPath1, err := cfw.babelTransform(cfgPath)
-	if err != nil {
-		t.Fatalf("first babelTransform failed: %v", err)
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
 	}
-	if outPath1 == cfgPath {
-		t.Fatalf("expected transformed file path, got original %q", outPath1)
-	}
-
-	// Second call MUST hit the persistent disk cache BEFORE invoking Babel
-	start := time.Now()
-	outPath2, err := cfw.babelTransform(cfgPath)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("second babelTransform failed: %v", err)
-	}
-	if outPath2 != outPath1 {
-		t.Errorf("got %q, want cached %q", outPath2, outPath1)
-	}
-	if elapsed > 50*time.Millisecond {
-		t.Errorf("cached babelTransform took %v, expected <50ms (regression: running Babel before checking cache)", elapsed)
-	}
+	return -1
 }
 
 func TestVM_URLShortenersOption(t *testing.T) {
@@ -110,15 +124,29 @@ func TestVM_URLShortenersOption(t *testing.T) {
 	})
 }
 
-func BenchmarkBabelTransform_SkipNoNamedGroups(b *testing.B) {
+func BenchmarkBundleConfig_CacheHit(b *testing.B) {
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 	dir := b.TempDir()
 	cfgPath := filepath.Join(dir, "finicky.js")
 	_ = os.WriteFile(cfgPath, []byte(`export default { defaultBrowser: "Safari" };`), 0644)
-	cfw := &ConfigFileWatcher{}
+
+	cfw := &ConfigFileWatcher{
+		customConfigPath: cfgPath,
+		namespace:        "finickyConfig",
+		cache: &ConfigCache{
+			cachePath: filepath.Join(dir, "cache.json"),
+		},
+	}
+	if _, _, err := cfw.BundleConfig(); err != nil {
+		b.Fatal(err)
+	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := cfw.babelTransform(cfgPath); err != nil {
+		if _, _, err := cfw.BundleConfig(); err != nil {
 			b.Fatal(err)
 		}
 	}

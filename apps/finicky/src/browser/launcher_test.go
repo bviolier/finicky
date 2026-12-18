@@ -239,11 +239,6 @@ func TestChromiumProfileParsingAndCacheInvalidation(t *testing.T) {
 		t.Fatal("expected false for unknown profile")
 	}
 
-	all := getAllChromiumProfiles(localStatePath)
-	if !reflect.DeepEqual(all, []string{"Personal", "Work"}) {
-		t.Errorf("getAllChromiumProfiles = %v, want [Personal Work]", all)
-	}
-
 	// Update file with a new profile + bumped mtime; cache must invalidate.
 	writeState(map[string]string{"Default": "Personal", "Profile 1": "Work", "Profile 2": "Client"}, 100)
 	future := time.Now().Add(2 * time.Second)

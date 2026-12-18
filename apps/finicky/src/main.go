@@ -15,10 +15,7 @@ import (
 	"finicky/config"
 	"finicky/logger"
 	"finicky/resolver"
-	"finicky/rules"
 	"finicky/util"
-	"finicky/version"
-	"finicky/window"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -32,11 +29,6 @@ import (
 //go:embed assets/finickyConfigAPI.js
 var finickyConfigAPIJS []byte
 
-type UpdateInfo struct {
-	ReleaseInfo        *version.ReleaseInfo
-	UpdateCheckEnabled bool
-}
-
 type URLInfo struct {
 	URL              string
 	Opener           *resolver.OpenerInfo
@@ -44,45 +36,14 @@ type URLInfo struct {
 	OpenInBackground bool
 }
 
-type ConfigInfo struct {
-	Handlers       int16  `json:"handlers"`
-	Rewrites       int16  `json:"rewrites"`
-	DefaultBrowser string `json:"defaultBrowser"`
-	ConfigPath     string `json:"configPath"`
-}
-
-// configPayload is the REST/SSE "config" wire shape. Embedding ConfigInfo
-// and config.ConfigOptions means their fields only need to be named once,
-// in their own tagged struct definitions, instead of being restated as
-// string literal map keys that could silently drift from the struct.
-type configPayload struct {
-	ConfigInfo
-	HasJsConfig bool                 `json:"hasJsConfig"`
-	Options     config.ConfigOptions `json:"options"`
-}
-
-var urlListener chan URLInfo = make(chan URLInfo, 32)
-var windowClosed chan struct{} = make(chan struct{}, 4)
-var vm *config.VM
-
-var forceWindowOpen bool = false
-var queueWindowOpen chan bool = make(chan bool, 4)
-var lastError error
-var dryRun bool = false
-var skipJSConfig bool = false
-var updateInfo UpdateInfo
-var configInfo *ConfigInfo
-var lastConfigPayload interface{}
-var shouldKeepRunning bool = true
-
-// stateMu guards vm, updateInfo, configInfo, lastConfigPayload, and
-// shouldKeepRunning. They're written from the single event-loop goroutine in
-// main() (and from setupVM) but now also read/written from the REST API's
-// HTTP handler goroutines (window.TestURLFunc, window.SaveRulesHandler,
-// window.GetConfigFunc, window.GetUpdateInfoFunc), so plain reads/writes are
-// no longer safe. Always go through the getX/setX helpers below instead of
-// touching these globals directly.
-var stateMu sync.Mutex
+var (
+	urlListener       = make(chan URLInfo, 32)
+	dryRun            = false
+	stateMu           sync.Mutex
+	vm                *config.VM
+	currentConfigPath string
+	shouldKeepRunning = true
+)
 
 func getVM() *config.VM {
 	stateMu.Lock()
@@ -90,54 +51,19 @@ func getVM() *config.VM {
 	return vm
 }
 
-func setVM(v *config.VM) {
+func setVM(v *config.VM, cfgPath string) {
 	stateMu.Lock()
 	vm = v
-	stateMu.Unlock()
-}
-
-func getUpdateInfo() UpdateInfo {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return updateInfo
-}
-
-func setUpdateInfo(ui UpdateInfo) {
-	stateMu.Lock()
-	updateInfo = ui
-	stateMu.Unlock()
-}
-
-func getConfigInfo() *ConfigInfo {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return configInfo
-}
-
-func getConfigPayload() interface{} {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return lastConfigPayload
-}
-
-// publishConfigInfo records a freshly computed ConfigInfo and returns the
-// resulting effective value. If ci is nil the previously published
-// ConfigInfo is kept and returned (mirrors the pre-existing behavior in
-// setupVM, where a nil ConfigState from the VM doesn't clear out the prior
-// config).
-func publishConfigInfo(ci *ConfigInfo) *ConfigInfo {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	if ci != nil {
-		configInfo = ci
+	if cfgPath != "" {
+		currentConfigPath = cfgPath
 	}
-	return configInfo
+	stateMu.Unlock()
 }
 
-func setConfigPayload(payload interface{}) {
+func getConfigPath() string {
 	stateMu.Lock()
-	lastConfigPayload = payload
-	stateMu.Unlock()
+	defer stateMu.Unlock()
+	return currentConfigPath
 }
 
 func getShouldKeepRunning() bool {
@@ -145,15 +71,6 @@ func getShouldKeepRunning() bool {
 	defer stateMu.Unlock()
 	return shouldKeepRunning
 }
-
-// vmBuildMu serializes the "decide whether/how to rebuild the VM, build it,
-// then publish it" sequence run by the configChange case (main event-loop
-// goroutine) and window.SaveRulesHandler (an HTTP-handler goroutine, invoked
-// synchronously from POST /api/rules). stateMu alone only makes each
-// individual getVM()/setVM() call atomic, not that whole read-decide-write
-// sequence, so without this the two rebuild paths could race to publish and
-// whichever finished last would silently win, discarding the other's change.
-var vmBuildMu sync.Mutex
 
 func setShouldKeepRunning(v bool) {
 	stateMu.Lock()
@@ -166,162 +83,54 @@ func main() {
 	logger.Setup()
 	runtime.LockOSThread()
 
-	// Define command line flags
-	configPathPtr := flag.String("config", "", "Path to custom JS configuration file")
-	rulesPathPtr := flag.String("rules", "", "Path to custom rules JSON file")
-	noConfigPtr := flag.Bool("no-config", false, "Skip JS configuration file entirely")
-	windowPtr := flag.Bool("window", false, "Force window to open")
+	configPathPtr := flag.String("config", "", "Path to custom JS/TS configuration file")
 	dryRunPtr := flag.Bool("dry-run", false, "Simulate without actually opening browsers")
 	flag.Parse()
 
-	// Use the parsed values
 	customConfigPath := *configPathPtr
 	if customConfigPath != "" {
 		slog.Debug("Using custom config path", "path", customConfigPath)
 	}
-
-	if *rulesPathPtr != "" {
-		slog.Debug("Using custom rules path", "path", *rulesPathPtr)
-		rules.SetCustomPath(*rulesPathPtr)
-	}
-
-	if *noConfigPtr {
-		slog.Debug("Skipping JS config")
-		skipJSConfig = true
-	}
-
-	if *windowPtr {
-		forceWindowOpen = true
-	}
-
 	dryRun = *dryRunPtr
 
-	currentVersion := version.GetCurrentVersion()
-	commitHash, buildDate := version.GetBuildInfo()
-	slog.Info("Starting Finicky", "version", currentVersion)
-	slog.Debug("Build info", "buildDate", buildDate, "commitHash", commitHash)
+	slog.Info("Starting Finicky")
 
 	go func() {
-		is_default_browser, err := setDefaultBrowser()
+		isDefault, err := setDefaultBrowser()
 		if err != nil {
 			slog.Debug("Failed checking if we are the default browser", "error", err)
-		} else if !is_default_browser {
+		} else if !isDefault {
 			slog.Debug("Finicky is not the default browser")
 		} else {
 			slog.Debug("Finicky is the default browser")
 		}
 	}()
 
-	namespace := "finickyConfig"
+	const namespace = "finickyConfig"
 	configChange := make(chan struct{}, 1)
 	cfw, err := config.NewConfigFileWatcher(customConfigPath, namespace, configChange)
-
 	if err != nil {
-		handleFatalError(fmt.Sprintf("Failed to setup config file watcher: %v", err))
+		handleError(fmt.Sprintf("Failed to setup config file watcher: %v", err))
+	} else {
+		initialVM, cfgPath, err := setupVM(cfw, namespace)
+		if err != nil {
+			handleError(err.Error())
+		} else {
+			setVM(initialVM, cfgPath)
+		}
 	}
-
-	initialVM, err := setupVM(cfw, namespace)
-	if err != nil {
-		handleFatalError(err.Error())
-	}
-	setVM(initialVM)
 
 	slog.Debug("VM setup complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
-
-	go checkForUpdates()
-
-	window.TestURLFunc = func(url string) (interface{}, error) {
-		slog.Debug("Testing URL", "url", url)
-		cfg, err := resolver.ResolveURL(getVM(), url, nil, false)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]interface{}{
-			"url":              cfg.URL,
-			"browser":          cfg.Name,
-			"openInBackground": cfg.OpenInBackground,
-			"profile":          cfg.Profile,
-			"args":             cfg.Args,
-		}, nil
-	}
-
-	window.GetVersionFunc = version.GetCurrentVersion
-
-	window.GetConfigFunc = func() interface{} {
-		return getConfigPayload()
-	}
-
-	window.GetUpdateInfoFunc = func() interface{} {
-		ui := getUpdateInfo()
-		if ui.ReleaseInfo == nil && !ui.UpdateCheckEnabled {
-			return nil
-		}
-		return buildUpdateInfoPayload(ui)
-	}
-
-	// Set up rules save handler before starting the API server below, since
-	// StartAPIServer begins accepting HTTP requests immediately and a
-	// POST /api/rules landing before this assignment would silently skip
-	// the VM rebuild while still reporting success.
-	// When there is no JS config, rebuild the VM from the updated rules.
-	// When there is a JS config, JSON rules are loaded fresh in evaluateURL — nothing to do.
-	// Invoked synchronously from the /api/rules HTTP handler so the new VM is
-	// guaranteed to be in place by the time that request completes.
-	window.SaveRulesHandler = func(rf rules.RulesFile) {
-		vmBuildMu.Lock()
-		defer vmBuildMu.Unlock()
-		slog.Debug("Rules updated", "count", len(rf.Rules))
-		resolver.SetCachedRules(rf)
-		if v := getVM(); v == nil || !v.IsJSConfig() {
-			if rf.DefaultBrowser == "" && len(rf.Rules) == 0 && rf.Options == nil {
-				setVM(nil)
-				setShouldKeepRunning(true)
-				return
-			}
-			script, err := rules.ToJSConfigScript(rf, namespace)
-			if err != nil {
-				slog.Error("Failed to generate config from rules", "error", err)
-				return
-			}
-			newVM, err := config.NewFromScript(finickyConfigAPIJS, namespace, script)
-			if err != nil {
-				slog.Error("Failed to rebuild VM from rules", "error", err)
-				return
-			}
-			setVM(newVM)
-			if newVM != nil {
-				rulesPath, _ := rules.GetPath()
-				publishConfig(newVM, rulesPath)
-				setShouldKeepRunning(newVM.GetAllConfigOptions().KeepRunning)
-				go checkForUpdates()
-			}
-		}
-	}
-
-	window.OnWindowClose = func() {
-		select {
-		case windowClosed <- struct{}{}:
-		default:
-		}
-	}
-
-	if err := window.StartAPIServer(); err != nil {
-		handleFatalError(fmt.Sprintf("Failed to start API server: %v", err))
-	}
-
-	const oneDay = 24 * time.Hour
-
-	var showingWindow bool = false
-	var activeURLs int = 0
-	urlDone := make(chan struct{}, 32)
-	timeoutChan := time.After(1 * time.Second)
-	updateChan := time.After(oneDay)
 
 	if v := getVM(); v != nil {
 		setShouldKeepRunning(v.GetAllConfigOptions().KeepRunning)
 	}
-	if getShouldKeepRunning() {
-		timeoutChan = nil
+
+	var activeURLs int
+	urlDone := make(chan struct{}, 32)
+	var timeoutChan <-chan time.Time
+	if !getShouldKeepRunning() {
+		timeoutChan = time.After(1 * time.Second)
 	}
 
 	go func() {
@@ -340,7 +149,7 @@ func main() {
 				activeURLs--
 				if activeURLs <= 0 {
 					activeURLs = 0
-					if !showingWindow && !getShouldKeepRunning() {
+					if !getShouldKeepRunning() {
 						timeoutChan = time.After(2 * time.Second)
 					} else {
 						timeoutChan = nil
@@ -348,51 +157,26 @@ func main() {
 				}
 
 			case <-configChange:
-				startTime := time.Now()
+				reloadStart := time.Now()
 				slog.Debug("Config has changed")
-				vmBuildMu.Lock()
-				newVM, setupErr := setupVM(cfw, namespace)
+				newVM, cfgPath, setupErr := setupVM(cfw, namespace)
 				if setupErr != nil {
-					// Keep the last good VM running rather than publishing
-					// the failed reload's nil result, so URL handling still
-					// uses the previous config while the error is surfaced.
-					handleRuntimeError(setupErr)
+					handleError(setupErr.Error())
 				} else {
-					setVM(newVM)
-					lastError = nil
+					setVM(newVM, cfgPath)
 					C.SetStatusItemError(false)
 					keepRunning := true
 					if newVM != nil {
 						keepRunning = newVM.GetAllConfigOptions().KeepRunning
 					}
 					setShouldKeepRunning(keepRunning)
-					go checkForUpdates()
 				}
-				vmBuildMu.Unlock()
-				slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
-
-			case shouldShowWindow := <-queueWindowOpen:
-				if !showingWindow && shouldShowWindow {
-					go ShowConfigWindow()
-					showingWindow = true
-					timeoutChan = nil
-				}
-
-			case <-updateChan:
-				go checkForUpdates()
-				updateChan = time.After(oneDay)
-
-			case <-windowClosed:
-				if !getShouldKeepRunning() {
-					slog.Info("Exiting due to window closed")
-					tearDown()
-				} else {
-					slog.Debug("Window closed")
-				}
+				slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(reloadStart).Microseconds())/1000))
 
 			case <-timeoutChan:
 				slog.Info("Exiting due to timeout")
-				tearDown()
+				logger.Close()
+				os.Exit(0)
 			}
 		}
 	}()
@@ -401,31 +185,25 @@ func main() {
 	if v := getVM(); v != nil {
 		shouldHideIcon = v.GetAllConfigOptions().HideIcon
 	}
-	C.RunApp(C.bool(forceWindowOpen), C.bool(!shouldHideIcon), C.bool(getShouldKeepRunning()))
+	C.RunApp(C.bool(!shouldHideIcon), C.bool(getShouldKeepRunning()))
 }
 
 func processURL(urlInfo URLInfo) {
 	startTime := time.Now()
-	url := urlInfo.URL
-	slog.Info("URL received", "url", url)
+	slog.Info("URL received", "url", urlInfo.URL)
 
 	currentVM := getVM()
-	// Fetch opener windowTitle off the AppKit main thread with a 50ms AX IPC cap,
-	// and only when a JS config is active (JSON rules cannot inspect windowTitle).
-	if urlInfo.SenderPID > 0 && urlInfo.Opener != nil && currentVM != nil && currentVM.IsJSConfig() {
+	if urlInfo.SenderPID > 0 && urlInfo.Opener != nil && currentVM != nil {
 		if title := util.GetWindowTitle(urlInfo.SenderPID); title != "" {
 			urlInfo.Opener.WindowTitle = title
 		}
 	}
 
-	cfg, err := resolver.ResolveURL(currentVM, url, urlInfo.Opener, urlInfo.OpenInBackground)
+	cfg, err := resolver.ResolveURL(currentVM, urlInfo.URL, urlInfo.Opener, urlInfo.OpenInBackground)
 	if err != nil {
-		handleRuntimeError(err)
-	} else {
-		stateMu.Lock()
-		lastError = nil
-		stateMu.Unlock()
+		handleError(err.Error())
 	}
+
 	if launchErr := browser.LaunchBrowser(*cfg, dryRun, urlInfo.OpenInBackground); launchErr != nil {
 		slog.Error("Failed to start browser", "error", launchErr)
 	}
@@ -433,18 +211,14 @@ func processURL(urlInfo URLInfo) {
 	slog.Debug("Time taken evaluating URL and opening browser", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
 }
 
-func handleRuntimeError(err error) {
-	slog.Error("Failed evaluating url", "error", err)
-	stateMu.Lock()
-	lastError = err
-	stateMu.Unlock()
+func handleError(msg string) {
+	slog.Error("Configuration/evaluation error", "error", msg)
 	C.SetStatusItemError(true)
 }
 
 //export HandleURL
 func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, senderPid C.int32_t, openInBackground C.bool) {
 	var opener resolver.OpenerInfo
-
 	if name != nil && bundleId != nil && path != nil {
 		opener = resolver.OpenerInfo{
 			Name:     C.GoString(name),
@@ -454,8 +228,6 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, sender
 	}
 
 	urlString := C.GoString(url)
-
-	// Handle finicky:// protocol URLs by extracting and decoding the embedded URL
 	if strings.HasPrefix(urlString, "finicky://open/") {
 		encodedURL := strings.TrimPrefix(urlString, "finicky://open/")
 		if decodedBytes, err := base64.StdEncoding.DecodeString(encodedURL); err == nil {
@@ -474,171 +246,32 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, sender
 	}
 }
 
-func handleFatalError(errorMessage string) {
-	slog.Error("Fatal error", "msg", errorMessage)
-	lastError = fmt.Errorf("%s", errorMessage)
-	C.SetStatusItemError(true)
-}
-
-//export QueueWindowDisplay
-func QueueWindowDisplay(openWindow int32) {
-	queueWindowOpen <- openWindow != 0
-}
-
-//export ShowConfigWindow
-func ShowConfigWindow() {
-	slog.Debug("Showing window")
-	window.ShowWindow()
-}
-
 //export GetCurrentConfigPath
 func GetCurrentConfigPath() *C.char {
-	if ci := getConfigInfo(); ci != nil && ci.ConfigPath != "" {
-		cPath := C.CString(ci.ConfigPath)
-		return cPath
-	} else {
-		return nil
+	if p := getConfigPath(); p != "" {
+		return C.CString(p)
 	}
+	return nil
 }
 
-func checkForUpdates() {
-	// GetAllConfigOptions returns defaults (checkForUpdates on) for a nil VM.
-	enabled := getVM().GetAllConfigOptions().CheckForUpdates
-	releaseInfo, updateCheckEnabled, err := version.CheckForUpdatesIfEnabled(enabled)
-	if err != nil {
-		slog.Error("Error checking for updates", "error", err)
-	}
-
-	ui := UpdateInfo{
-		ReleaseInfo:        releaseInfo,
-		UpdateCheckEnabled: updateCheckEnabled,
-	}
-	setUpdateInfo(ui)
-
-	if ui.ReleaseInfo != nil && ui.ReleaseInfo.HasUpdate {
-		slog.Info("New version is available", "version", ui.ReleaseInfo.LatestVersion)
-	}
-
-	window.BroadcastSSE("updateInfo", buildUpdateInfoPayload(ui))
-}
-
-func buildUpdateInfoPayload(ui UpdateInfo) map[string]interface{} {
-	if ui.ReleaseInfo != nil {
-		return map[string]interface{}{
-			"version":            ui.ReleaseInfo.LatestVersion,
-			"hasUpdate":          ui.ReleaseInfo.HasUpdate,
-			"updateCheckEnabled": ui.UpdateCheckEnabled,
-			"downloadUrl":        ui.ReleaseInfo.DownloadUrl,
-			"releaseUrl":         ui.ReleaseInfo.ReleaseUrl,
-		}
-	}
-	return map[string]interface{}{
-		"version": "", "hasUpdate": false,
-		"updateCheckEnabled": ui.UpdateCheckEnabled,
-		"downloadUrl":        "", "releaseUrl": "",
-	}
-}
-
-func tearDown() {
-	logger.Close()
-	slog.Info("Exiting...")
-	os.Exit(0)
-}
-
-func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error) {
-	logRequests := true
-	var err error
-
+func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, string, error) {
+	logRequests := false
 	defer func() {
-		err = logger.SetupFile(logRequests)
-		if err != nil {
+		if err := logger.SetupFile(logRequests); err != nil {
 			slog.Warn("Failed to setup file logging", "error", err)
 		}
 	}()
 
-	var currentBundlePath, configPath string
-	if !skipJSConfig {
-		var err2 error
-		currentBundlePath, configPath, err2 = cfw.BundleConfig()
-		if err2 != nil {
-			return nil, fmt.Errorf("failed to read config: %v", err2)
-		}
+	bundlePath, configPath, err := cfw.BundleConfig()
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read config: %v", err)
 	}
 
-	// Always seed the cached rules from disk so JSON rules are applied
-	// immediately on startup, even when a JS config is also present.
-	if rf, rulesErr := rules.Load(); rulesErr != nil {
-		slog.Warn("Failed to pre-load rules cache", "error", rulesErr)
-	} else {
-		resolver.SetCachedRules(rf)
-	}
-
-	var newVM *config.VM
-
-	if currentBundlePath != "" {
-		newVM, err = config.New(finickyConfigAPIJS, namespace, currentBundlePath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to setup VM: %v", err)
-		}
-	} else {
-		rf, rulesErr := rules.Load()
-		if rulesErr != nil {
-			slog.Warn("Failed to load rules file", "error", rulesErr)
-		} else {
-			resolver.SetCachedRules(rf)
-			if rf.DefaultBrowser != "" || len(rf.Rules) > 0 {
-				script, scriptErr := rules.ToJSConfigScript(rf, namespace)
-				if scriptErr != nil {
-					return nil, fmt.Errorf("failed to generate config from rules: %v", scriptErr)
-				}
-				newVM, err = config.NewFromScript(finickyConfigAPIJS, namespace, script)
-				if err != nil {
-					return nil, fmt.Errorf("failed to setup VM from rules: %v", err)
-				}
-				configPath, _ = rules.GetPath()
-			}
-		}
-	}
-
-	if newVM == nil {
-		return nil, nil
+	newVM, err := config.New(finickyConfigAPIJS, namespace, bundlePath)
+	if err != nil {
+		return nil, configPath, fmt.Errorf("failed to setup VM: %v", err)
 	}
 
 	logRequests = newVM.GetAllConfigOptions().LogRequests
-	publishConfig(newVM, configPath)
-
-	return newVM, nil
-}
-
-// publishConfig records the config state of a freshly built VM and broadcasts
-// it to the UI, so both the "config" SSE event and GET /api/initial-data
-// reflect it.
-func publishConfig(newVM *config.VM, configPath string) {
-	cs := newVM.GetConfigState()
-	var ci *ConfigInfo
-	if cs != nil {
-		ci = &ConfigInfo{
-			Handlers:       cs.Handlers,
-			Rewrites:       cs.Rewrites,
-			DefaultBrowser: cs.DefaultBrowser,
-			ConfigPath:     configPath,
-		}
-	}
-
-	// publishConfigInfo keeps the previously published ConfigInfo when cs
-	// (and so ci) is nil, mirroring the prior behavior of setupVM. On the
-	// very first call there's nothing previously published yet, so fall
-	// back to an empty ConfigInfo rather than dereferencing nil below.
-	publishedCI := publishConfigInfo(ci)
-	if publishedCI == nil {
-		publishedCI = &ConfigInfo{}
-	}
-	payload := configPayload{
-		ConfigInfo:  *publishedCI,
-		HasJsConfig: newVM.IsJSConfig(),
-		Options:     newVM.GetAllConfigOptions(),
-	}
-	payload.ConfigPath = util.ShortenPath(publishedCI.ConfigPath)
-	setConfigPayload(payload)
-	window.BroadcastSSE("config", payload)
+	return newVM, configPath, nil
 }
