@@ -3,6 +3,7 @@ package logger
 import (
 	"bytes"
 	"log/slog"
+	"os"
 	"sync"
 	"testing"
 )
@@ -47,4 +48,26 @@ func TestLogger_ConcurrentWritesRaceFree(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestGetLogFilePath_WritesSnapshotWhenFileLoggingDisabled(t *testing.T) {
+	Setup()
+	if err := SetupFile(false); err != nil {
+		t.Fatal(err)
+	}
+
+	const marker = "finicky-open-logs-snapshot-marker"
+	slog.Info(marker)
+
+	p, err := GetLogFilePath()
+	if err != nil {
+		t.Fatalf("GetLogFilePath failed: %v", err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("failed to read snapshot at %q: %v", p, err)
+	}
+	if !bytes.Contains(data, []byte(marker)) {
+		t.Errorf("expected snapshot %q to contain %q", p, marker)
+	}
 }

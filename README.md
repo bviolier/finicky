@@ -23,7 +23,7 @@ To keep the codebase small, auditable, and fast to build, the following were rem
 - Upstream update checker (`version/`) and Apple notarization/release scripts
 - Browser context-menu extension (`apps/browser-addon`)
 
-What stays: the macOS menu bar icon (**Edit config** / **Quit** + error badge), live file-watching reload of `~/.finicky.js` / `~/.finicky.ts`, and the full Finicky v4 JavaScript configuration API.
+What stays: the macOS menu bar icon (**Edit config** / **Open logs** / **Quit** + error badge), live file-watching reload of `~/.finicky.js` / `~/.finicky.ts`, and the full Finicky v4 JavaScript configuration API.
 
 ---
 

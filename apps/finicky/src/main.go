@@ -254,6 +254,16 @@ func GetCurrentConfigPath() *C.char {
 	return nil
 }
 
+//export GetLogFilePath
+func GetLogFilePath() *C.char {
+	p, err := logger.GetLogFilePath()
+	if err != nil {
+		slog.Error("Failed to prepare log file", "error", err)
+		return nil
+	}
+	return C.CString(p)
+}
+
 func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, string, error) {
 	logRequests := false
 	defer func() {

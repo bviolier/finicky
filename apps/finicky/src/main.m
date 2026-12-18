@@ -96,9 +96,10 @@
     if (configPath) {
         free(configPath);
         [menu addItemWithTitle:@"Edit config" action:@selector(editConfigAction:) keyEquivalent:@""];
-        [menu addItem:[NSMenuItem separatorItem]];
     }
 
+    [menu addItemWithTitle:@"Open logs" action:@selector(openLogsAction:) keyEquivalent:@""];
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
 }
@@ -179,6 +180,17 @@
     if (configPath) {
         NSString *path = [NSString stringWithUTF8String:configPath];
         free(configPath);
+        if (path && [path length] > 0) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
+        }
+    }
+}
+
+- (void)openLogsAction:(id)sender {
+    char *logPath = GetLogFilePath();
+    if (logPath) {
+        NSString *path = [NSString stringWithUTF8String:logPath];
+        free(logPath);
         if (path && [path length] > 0) {
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
         }

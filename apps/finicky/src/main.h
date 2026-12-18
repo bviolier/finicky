@@ -11,6 +11,7 @@
 
 extern void HandleURL(char *url, char *name, char *bundleId, char *path, int32_t senderPid, bool openInBackground);
 extern char* GetCurrentConfigPath();
+extern char* GetLogFilePath();
 
 #ifdef __OBJC__
 @interface BrowseAppDelegate: NSObject<NSApplicationDelegate>
