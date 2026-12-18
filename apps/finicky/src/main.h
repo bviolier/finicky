@@ -8,8 +8,9 @@
 
 #include <syslog.h>
 #include <stdbool.h>
+#include <stdint.h>
 
-extern void HandleURL(char *url, char *name, char *bundleId, char *path, char *windowTitle, bool openInBackground);
+extern void HandleURL(char *url, char *name, char *bundleId, char *path, int32_t senderPid, bool openInBackground);
 extern void QueueWindowDisplay(int launchedByUser);
 extern void ShowConfigWindow();
 extern char* GetCurrentConfigPath();

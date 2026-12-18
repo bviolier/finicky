@@ -12,6 +12,7 @@ import {
   BrowserConfig,
   BrowserConfigStrict,
   AppType,
+  HandlerRule,
 } from "./configSchema";
 import * as utilities from "./utilities";
 import { matchWildcard } from "./wildcard";
@@ -19,6 +20,10 @@ import { fromError } from "zod-validation-error";
 import { isLegacyURLObject, legacyURLObjectToString } from "./legacyURLObject";
 import { FinickyURL } from "./FinickyURL";
 export { utilities };
+
+// Cache already-validated config objects so repeated openUrl calls skip full
+// Zod schema traversal on every click inside Goja.
+const validatedConfigs = new WeakSet<object>();
 
 export function validateConfig(config: object): config is Config {
   if (!config) {
@@ -28,8 +33,15 @@ export function validateConfig(config: object): config is Config {
     return false;
   }
 
+  if (typeof config === "object" && validatedConfigs.has(config)) {
+    return true;
+  }
+
   try {
     ConfigSchema.parse(config);
+    if (typeof config === "object") {
+      validatedConfigs.add(config);
+    }
     return true;
   } catch (ex) {
     // Don't log parsing errors in test environment as they are expected
@@ -83,53 +95,70 @@ export function openUrl(
   urlString: string,
   opener: ProcessInfo | null,
   originalUrlString: string | null,
-  config: object
+  config: object,
+  extraHandlers?: HandlerRule[]
 ) {
   try {
-  if (!validateConfig(config)) {
-    throw new Error("Invalid config");
-  }
+    if (!validateConfig(config)) {
+      throw new Error("Invalid config");
+    }
 
-  let url = new FinickyURL(urlString, opener);
+    let url = new FinickyURL(urlString, opener);
 
-  const options: OpenUrlOptions = {
-    opener: opener,
-  };
+    const options: OpenUrlOptions = {
+      opener: opener,
+    };
 
-  if (originalUrlString) {
-    options.originalUrl = new FinickyURL(originalUrlString, opener);
-  }
-
-  let error: string | undefined;
-
-  try {
-    if (config.rewrite) {
-      for (const rewrite of config.rewrite) {
-        if (isMatch(rewrite.match, url, options)) {
-          url = rewriteUrl(rewrite.url, url, options);
-        }
+    if (originalUrlString) {
+      if (originalUrlString === urlString && !(config.rewrite && config.rewrite.length > 0)) {
+        options.originalUrl = url;
+      } else {
+        options.originalUrl = new FinickyURL(originalUrlString, opener);
       }
     }
 
-    if (config.handlers) {
-      for (const [index, handler] of config.handlers.entries()) {
-        if (isMatch(handler.match, url, options)) {
-          return {
-            browser: resolveBrowser(handler.browser, url, options),
-          };
+    let error: string | undefined;
+
+    try {
+      if (config.rewrite) {
+        for (const rewrite of config.rewrite) {
+          if (isMatch(rewrite.match, url, options)) {
+            url = rewriteUrl(rewrite.url, url, options);
+          }
         }
       }
+
+      const urlHref = url.href;
+
+      if (config.handlers) {
+        for (const handler of config.handlers) {
+          if (isMatch(handler.match, url, options, urlHref)) {
+            return {
+              browser: resolveBrowser(handler.browser, url, options, urlHref),
+            };
+          }
+        }
+      }
+
+      if (extraHandlers && extraHandlers.length > 0) {
+        for (const handler of extraHandlers) {
+          if (isMatch(handler.match, url, options, urlHref)) {
+            return {
+              browser: resolveBrowser(handler.browser, url, options, urlHref),
+            };
+          }
+        }
+      }
+    } catch (ex: unknown) {
+      error = ex instanceof Error ? ex.message : String(ex);
     }
-  } catch (ex: unknown) {
-    error = ex instanceof Error ? ex.message : String(ex);
-  }
 
-  const browser = resolveBrowser(config.defaultBrowser, url, options);
+    const browser = resolveBrowser(config.defaultBrowser, url, options);
 
-  return {
-    browser,
-    error,
-  };
+    return {
+      browser,
+      error,
+    };
   } catch (ex: unknown) {
     throw new Error(
       JSON.stringify(
@@ -187,7 +216,8 @@ export function resolveBrowserInfo(
 export function resolveBrowser(
   browser: BrowserSpecification,
   url: URL | FinickyURL,
-  options: OpenUrlOptions
+  options: OpenUrlOptions,
+  cachedHref?: string
 ): BrowserConfigStrict {
   const config =
     typeof browser === "function" ? browser(url, options) : browser;
@@ -206,10 +236,14 @@ export function resolveBrowser(
   }
 
   try {
-    BrowserSpecificationSchema.parse(config);
+    // Fast path: strings and null are always valid BrowserSpecifications; only
+    // invoke Zod schema parsing for objects or unexpected runtime types.
+    if (typeof config !== "string" && config !== null) {
+      BrowserSpecificationSchema.parse(config);
+    }
 
     const browserConfig = createBrowserConfig(config);
-    const finalConfig = { ...browserConfig, url: url.href };
+    const finalConfig = { ...browserConfig, url: cachedHref ?? url.href };
 
     return finalConfig;
   } catch (ex: unknown) {
@@ -287,10 +321,17 @@ export function rewriteUrl(
 export function isMatch(
   match: UrlMatcherPattern,
   url: URL | FinickyURL,
-  options: OpenUrlOptions
+  options: OpenUrlOptions,
+  cachedHref?: string
 ): boolean {
   if (Array.isArray(match)) {
-    return match.some((m) => isMatch(m, url, options));
+    const href = cachedHref ?? url.href;
+    for (let i = 0; i < match.length; i++) {
+      if (isMatch(match[i], url, options, href)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   if (typeof match === "string") {
@@ -298,11 +339,11 @@ export function isMatch(
       return false; // Empty string should not match anything
     }
 
-    return matchWildcard(match, url.href);
+    return matchWildcard(match, cachedHref ?? url.href);
   }
 
   if (match instanceof RegExp) {
-    return match.test(url.href);
+    return match.test(cachedHref ?? url.href);
   }
 
   if (typeof match === "function") {

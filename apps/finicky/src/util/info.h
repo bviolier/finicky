@@ -2,6 +2,7 @@
 #define INFO_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct {
     bool shift;
@@ -29,5 +30,6 @@ PowerInfo getPowerInfo(void);
 _Bool isAppRunning(const char* identifier);
 const char* getNSHomeDirectory(void);  /* caller must free */
 const char* getNSCacheDirectory(void); /* caller must free; may return NULL */
+char* getWindowTitleForPID(int32_t pid); /* caller must free; may return NULL */
 
 #endif /* INFO_H */

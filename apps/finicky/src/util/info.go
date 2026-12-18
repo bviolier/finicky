@@ -2,7 +2,7 @@ package util
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework CoreServices -framework IOKit
+#cgo LDFLAGS: -framework Cocoa -framework CoreServices -framework IOKit -framework SystemConfiguration -framework ApplicationServices
 #include <stdlib.h>
 #include "info.h"
 // PowerInfo struct and getPowerInfo function for power status
@@ -10,8 +10,18 @@ package util
 import "C"
 import (
 	"log/slog"
+	"sync"
+	"time"
 	"unsafe"
 )
+
+var (
+	sysInfoMu       sync.RWMutex
+	sysInfoCached   map[string]string
+	sysInfoCachedAt time.Time
+)
+
+const sysInfoCacheTTL = 30 * time.Second
 
 // GetModifierKeys returns the current state of modifier keys
 func GetModifierKeys() map[string]bool {
@@ -36,14 +46,36 @@ func GetModifierKeys() map[string]bool {
 	return result
 }
 
-// GetSystemInfo returns system information
+// GetSystemInfo returns system information, cached briefly so repeated handler
+// calls avoid repeated SystemConfiguration IPC.
 func GetSystemInfo() map[string]string {
+	sysInfoMu.RLock()
+	if sysInfoCached != nil && time.Since(sysInfoCachedAt) < sysInfoCacheTTL {
+		result := map[string]string{
+			"localizedName": sysInfoCached["localizedName"],
+			"name":          sysInfoCached["name"],
+		}
+		sysInfoMu.RUnlock()
+		return result
+	}
+	sysInfoMu.RUnlock()
+
 	info := C.getSystemInfo()
 	defer C.free(unsafe.Pointer(info.localizedName))
 	defer C.free(unsafe.Pointer(info.name))
-	return map[string]string{
+	fresh := map[string]string{
 		"localizedName": C.GoString(info.localizedName),
 		"name":          C.GoString(info.name),
+	}
+
+	sysInfoMu.Lock()
+	sysInfoCached = fresh
+	sysInfoCachedAt = time.Now()
+	sysInfoMu.Unlock()
+
+	return map[string]string{
+		"localizedName": fresh["localizedName"],
+		"name":          fresh["name"],
 	}
 }
 
@@ -78,4 +110,19 @@ func IsAppRunning(identifier string) bool {
 	isRunning := bool(C.isAppRunning(cIdentifier))
 	slog.Debug("App running info", "identifier", identifier, "isRunning", isRunning)
 	return isRunning
+}
+
+// GetWindowTitle returns the focused window title of the given process via
+// Accessibility API with a tight 50ms IPC timeout. Returns "" immediately if
+// Accessibility permission is not granted or pid <= 0. Safe to call off the main thread.
+func GetWindowTitle(pid int32) string {
+	if pid <= 0 {
+		return ""
+	}
+	cTitle := C.getWindowTitleForPID(C.int32_t(pid))
+	if cTitle == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(cTitle))
+	return C.GoString(cTitle)
 }

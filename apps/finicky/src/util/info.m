@@ -1,9 +1,12 @@
 #import "info.h"
 #import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
 
 ModifierKeys getModifierKeys() {
     NSEventModifierFlags flags = [NSEvent modifierFlags];
@@ -19,15 +22,30 @@ ModifierKeys getModifierKeys() {
 }
 
 SystemInfo getSystemInfo() {
-    NSHost *currentHost = [NSHost currentHost];
-    NSString *localizedNameStr = [currentHost localizedName] ?: @"";
-    NSString *nameStr = [currentHost name] ?: @"";
+    @autoreleasepool {
+        // Use POSIX gethostname() + SCDynamicStoreCopyComputerName() instead of
+        // [[NSHost currentHost] name], which does blocking reverse-DNS lookups.
+        char hostBuf[256] = {0};
+        NSString *nameStr = @"";
+        if (gethostname(hostBuf, sizeof(hostBuf) - 1) == 0 && hostBuf[0] != '\0') {
+            nameStr = [NSString stringWithUTF8String:hostBuf] ?: @"";
+        }
+        NSString *localizedNameStr = nil;
+        CFStringRef computerName = SCDynamicStoreCopyComputerName(NULL, NULL);
+        if (computerName) {
+            localizedNameStr = [[(NSString *)computerName copy] autorelease];
+            CFRelease(computerName);
+        }
+        if (!localizedNameStr || localizedNameStr.length == 0) {
+            localizedNameStr = nameStr;
+        }
 
-    SystemInfo info = {
-        .localizedName = strdup([localizedNameStr UTF8String]),
-        .name = strdup([nameStr UTF8String])
-    };
-    return info;
+        SystemInfo info = {
+            .localizedName = strdup([localizedNameStr UTF8String]),
+            .name = strdup([nameStr UTF8String])
+        };
+        return info;
+    }
 }
 
 PowerInfo getPowerInfo() {
@@ -94,27 +112,71 @@ PowerInfo getPowerInfo() {
 }
 
 _Bool isAppRunning(const char* identifier) {
-    if (!identifier) {
+    @autoreleasepool {
+        if (!identifier) {
+            return 0;
+        }
+
+        NSString *identifierStr = [NSString stringWithUTF8String:identifier];
+        if (!identifierStr) {
+            return 0;
+        }
+
+        // Fast path for bundle identifiers
+        NSArray<NSRunningApplication *> *byBundle = [NSRunningApplication runningApplicationsWithBundleIdentifier:identifierStr];
+        for (NSRunningApplication *app in byBundle) {
+            if (![app isTerminated]) {
+                return 1;
+            }
+        }
+
+        NSArray<NSRunningApplication *> *runningApps = [[NSWorkspace sharedWorkspace] runningApplications];
+        for (NSRunningApplication *app in runningApps) {
+            if ([app isTerminated]) continue;
+            if ([[app localizedName] isEqualToString:identifierStr] ||
+                [[[app bundleURL] path] isEqualToString:identifierStr]) {
+                return 1;
+            }
+        }
+
         return 0;
     }
+}
 
-    NSString *identifierStr = [NSString stringWithUTF8String:identifier];
-    NSArray *runningApps = [[NSWorkspace sharedWorkspace] runningApplications];
-
-    for (NSRunningApplication *app in runningApps) {
-        // Check bundle ID
-        if ([[app bundleIdentifier] isEqualToString:identifierStr]) {
-            return 1;
+char* getWindowTitleForPID(int32_t pid) {
+    @autoreleasepool {
+        if (pid <= 0 || !AXIsProcessTrusted()) {
+            return NULL;
         }
 
-        // Check app name
-        NSString *appName = [app localizedName];
-        if ([appName isEqualToString:identifierStr]) {
-            return 1;
+        AXUIElementRef appElement = AXUIElementCreateApplication(pid);
+        if (!appElement) {
+            return NULL;
         }
+
+        // Cap AX IPC at 50ms (default is 6.0s per call) so busy Electron/Chromium
+        // opener apps cannot stall URL routing for seconds.
+        AXUIElementSetMessagingTimeout(appElement, 0.05f);
+
+        char *windowTitle = NULL;
+        AXUIElementRef focusedWindow = NULL;
+        AXError err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow);
+        if (err == kAXErrorSuccess && focusedWindow) {
+            AXUIElementSetMessagingTimeout(focusedWindow, 0.05f);
+            CFTypeRef titleValue = NULL;
+            AXError titleErr = AXUIElementCopyAttributeValue(focusedWindow, kAXTitleAttribute, &titleValue);
+            if (titleErr == kAXErrorSuccess && titleValue && CFGetTypeID(titleValue) == CFStringGetTypeID()) {
+                const char *utf8 = [(NSString *)titleValue UTF8String];
+                if (utf8) {
+                    windowTitle = strdup(utf8);
+                }
+            }
+            if (titleValue) CFRelease(titleValue);
+            CFRelease(focusedWindow);
+        }
+        CFRelease(appElement);
+        return windowTitle;
     }
-
-    return 0;
 }
 
 const char* getNSHomeDirectory(void) {

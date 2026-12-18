@@ -2,7 +2,9 @@ package resolver_test
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -317,5 +319,199 @@ func TestResolveURL_Concurrent(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func TestResolveURL_WindowTitleRouting(t *testing.T) {
+	vm := jsVM(t, `({
+		defaultBrowser: "Safari",
+		handlers: [
+			{
+				match: function(_url, { opener }) {
+					return Boolean(opener && opener.windowTitle && opener.windowTitle.includes("Acme Corp"));
+				},
+				browser: { name: "Google Chrome", profile: "Work" }
+			},
+			{
+				match: function(_url, { opener }) {
+					return Boolean(opener && opener.windowTitle && opener.windowTitle.includes("Friends"));
+				},
+				browser: { name: "Google Chrome", profile: "Personal" }
+			}
+		]
+	})`)
+
+	workSlack := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app", WindowTitle: "Slack - Acme Corp - #eng"}
+	personalSlack := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app", WindowTitle: "Slack - Friends - #general"}
+
+	res, err := ResolveURL(vm, "https://docs.google.com/doc/1", workSlack, false)
+	if err != nil || res.Name != "Google Chrome" || res.Profile != "Work" {
+		t.Fatalf("work Slack: got (%+v, %v), want Chrome/Work", res, err)
+	}
+
+	res, err = ResolveURL(vm, "https://docs.google.com/doc/1", personalSlack, false)
+	if err != nil || res.Name != "Google Chrome" || res.Profile != "Personal" {
+		t.Fatalf("personal Slack: got (%+v, %v), want Chrome/Personal", res, err)
+	}
+}
+
+func TestResolveURL_SafelinksUnwrappedBeforeMatching(t *testing.T) {
+	vm := jsVM(t, `({
+		defaultBrowser: "Safari",
+		handlers: [
+			{ match: "*github.com/*", browser: { name: "Google Chrome", profile: "Work" } }
+		]
+	})`)
+
+	target := "https://github.com/johnste/finicky"
+	safelink := "https://nam10.safelinks.protection.outlook.com/?url=" + url.QueryEscape(target) + "&data=xyz"
+
+	res, err := ResolveURL(vm, safelink, nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Name != "Google Chrome" || res.Profile != "Work" || res.URL != target {
+		t.Errorf("got (%+v), want Chrome/Work with unwrapped URL %q", res, target)
+	}
+}
+
+func TestResolveURL_InPlaceRewritePreservesOriginalURL(t *testing.T) {
+	vm := jsVM(t, `({
+		defaultBrowser: "Safari",
+		rewrite: [{
+			match: "*example.com*",
+			url: function(u) {
+				u.searchParams.delete("utm_source");
+				return u;
+			}
+		}],
+		handlers: [{
+			match: function(u, { originalUrl }) {
+				return originalUrl && originalUrl.href.includes("utm_source=mail") && !u.href.includes("utm_source");
+			},
+			browser: "Firefox"
+		}]
+	})`)
+
+	res, err := ResolveURL(vm, "https://example.com/page?utm_source=mail&id=42", nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Name != "Firefox" {
+		t.Errorf("expected Firefox (originalUrl preserved), got %q", res.Name)
+	}
+	if res.URL != "https://example.com/page?id=42" {
+		t.Errorf("expected stripped URL, got %q", res.URL)
+	}
+}
+
+func TestResolveURL_DynamicBrowserOptionsAndNullBrowser(t *testing.T) {
+	vm := jsVM(t, `({
+		defaultBrowser: "Safari",
+		handlers: [
+			{ match: "*blocked.example/*", browser: null },
+			{
+				match: "*work.example/*",
+				browser: function() {
+					return { name: "Google Chrome", profile: "Work", openInBackground: true, args: ["--incognito"] };
+				}
+			}
+		]
+	})`)
+
+	res, err := ResolveURL(vm, "https://blocked.example/ad", nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.AppType != "none" {
+		t.Errorf("expected AppType=none for null browser, got %q", res.AppType)
+	}
+
+	res, err = ResolveURL(vm, "https://work.example/app", nil, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Name != "Google Chrome" || res.Profile != "Work" || res.OpenInBackground == nil || !*res.OpenInBackground || len(res.Args) != 1 || res.Args[0] != "--incognito" {
+		t.Errorf("unexpected dynamic browser config: %+v", res)
+	}
+}
+
+func buildLargeConfigVM(tb testing.TB, handlerCount int) *config.VM {
+	tb.Helper()
+	apiBytes, err := os.ReadFile("../assets/finickyConfigAPI.js")
+	if err != nil {
+		tb.Fatalf("failed to load finickyConfigAPI.js: %v", err)
+	}
+	handlers := make([]string, 0, handlerCount)
+	for i := 0; i < handlerCount; i++ {
+		handlers = append(handlers, fmt.Sprintf(
+			`{ match: ["*.service%d.example.com/*", "https://app%d.internal.org/*"], browser: { name: "Google Chrome", profile: "Work" } }`,
+			i, i,
+		))
+	}
+	script := fmt.Sprintf(`var finickyConfig = { default: { defaultBrowser: "Safari", handlers: [%s] } };`, strings.Join(handlers, ","))
+	vm, err := config.NewFromScript(apiBytes, "finickyConfig", script)
+	if err != nil {
+		tb.Fatalf("NewFromScript: %v", err)
+	}
+	vm.SetIsJSConfig(true)
+	return vm
+}
+
+func BenchmarkResolveURL_SmallConfig(b *testing.B) {
+	vm := buildLargeConfigVM(b, 3)
+	opener := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app"}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ResolveURL(vm, "https://app1.internal.org/dashboard", opener, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResolveURL_50HandlersHit(b *testing.B) {
+	vm := buildLargeConfigVM(b, 50)
+	opener := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app"}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ResolveURL(vm, "https://app25.internal.org/issues/42", opener, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResolveURL_50HandlersMissMergedJSON(b *testing.B) {
+	vm := buildLargeConfigVM(b, 50)
+	SetCachedRules(rules.RulesFile{
+		DefaultBrowser: "Safari",
+		Rules: []rules.Rule{
+			{Match: []string{"*linear.app/*"}, Browser: "Google Chrome", Profile: "Work"},
+		},
+	})
+	defer SetCachedRules(rules.RulesFile{})
+	opener := &OpenerInfo{Name: "Slack", BundleID: "com.tinyspeck.slackmacgap", Path: "/Applications/Slack.app"}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ResolveURL(vm, "https://unmatched.example.org/some/path?a=1", opener, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkVMSetup_50Handlers(b *testing.B) {
+	apiBytes, err := os.ReadFile("../assets/finickyConfigAPI.js")
+	if err != nil {
+		b.Fatal(err)
+	}
+	handlers := make([]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		handlers = append(handlers, fmt.Sprintf(`{ match: "*.service%d.example.com/*", browser: "Google Chrome" }`, i))
+	}
+	script := fmt.Sprintf(`var finickyConfig = { default: { defaultBrowser: "Safari", handlers: [%s] } };`, strings.Join(handlers, ","))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := config.NewFromScript(apiBytes, "finickyConfig", script); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

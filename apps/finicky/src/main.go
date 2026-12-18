@@ -40,6 +40,7 @@ type UpdateInfo struct {
 type URLInfo struct {
 	URL              string
 	Opener           *resolver.OpenerInfo
+	SenderPID        int32
 	OpenInBackground bool
 }
 
@@ -60,12 +61,12 @@ type configPayload struct {
 	Options     config.ConfigOptions `json:"options"`
 }
 
-var urlListener chan URLInfo = make(chan URLInfo)
-var windowClosed chan struct{} = make(chan struct{})
+var urlListener chan URLInfo = make(chan URLInfo, 32)
+var windowClosed chan struct{} = make(chan struct{}, 4)
 var vm *config.VM
 
 var forceWindowOpen bool = false
-var queueWindowOpen chan bool = make(chan bool)
+var queueWindowOpen chan bool = make(chan bool, 4)
 var lastError error
 var dryRun bool = false
 var skipJSConfig bool = false
@@ -297,6 +298,13 @@ func main() {
 		}
 	}
 
+	window.OnWindowClose = func() {
+		select {
+		case windowClosed <- struct{}{}:
+		default:
+		}
+	}
+
 	if err := window.StartAPIServer(); err != nil {
 		handleFatalError(fmt.Sprintf("Failed to start API server: %v", err))
 	}
@@ -304,6 +312,8 @@ func main() {
 	const oneDay = 24 * time.Hour
 
 	var showingWindow bool = false
+	var activeURLs int = 0
+	urlDone := make(chan struct{}, 32)
 	timeoutChan := time.After(1 * time.Second)
 	updateChan := time.After(oneDay)
 
@@ -319,28 +329,22 @@ func main() {
 		for {
 			select {
 			case urlInfo := <-urlListener:
-				startTime := time.Now()
+				activeURLs++
+				timeoutChan = nil
+				go func(info URLInfo) {
+					defer func() { urlDone <- struct{}{} }()
+					processURL(info)
+				}(urlInfo)
 
-				url := urlInfo.URL
-
-				slog.Info("URL received", "url", url)
-
-				config, err := resolver.ResolveURL(getVM(), url, urlInfo.Opener, urlInfo.OpenInBackground)
-				if err != nil {
-					handleRuntimeError(err)
-				} else {
-					lastError = nil
-				}
-				if launchErr := browser.LaunchBrowser(*config, dryRun, urlInfo.OpenInBackground); launchErr != nil {
-					slog.Error("Failed to start browser", "error", launchErr)
-				}
-
-				slog.Debug("Time taken evaluating URL and opening browser", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
-
-				if !showingWindow && !getShouldKeepRunning() {
-					timeoutChan = time.After(2 * time.Second)
-				} else {
-					timeoutChan = nil
+			case <-urlDone:
+				activeURLs--
+				if activeURLs <= 0 {
+					activeURLs = 0
+					if !showingWindow && !getShouldKeepRunning() {
+						timeoutChan = time.After(2 * time.Second)
+					} else {
+						timeoutChan = nil
+					}
 				}
 
 			case <-configChange:
@@ -400,14 +404,45 @@ func main() {
 	C.RunApp(C.bool(forceWindowOpen), C.bool(!shouldHideIcon), C.bool(getShouldKeepRunning()))
 }
 
+func processURL(urlInfo URLInfo) {
+	startTime := time.Now()
+	url := urlInfo.URL
+	slog.Info("URL received", "url", url)
+
+	currentVM := getVM()
+	// Fetch opener windowTitle off the AppKit main thread with a 50ms AX IPC cap,
+	// and only when a JS config is active (JSON rules cannot inspect windowTitle).
+	if urlInfo.SenderPID > 0 && urlInfo.Opener != nil && currentVM != nil && currentVM.IsJSConfig() {
+		if title := util.GetWindowTitle(urlInfo.SenderPID); title != "" {
+			urlInfo.Opener.WindowTitle = title
+		}
+	}
+
+	cfg, err := resolver.ResolveURL(currentVM, url, urlInfo.Opener, urlInfo.OpenInBackground)
+	if err != nil {
+		handleRuntimeError(err)
+	} else {
+		stateMu.Lock()
+		lastError = nil
+		stateMu.Unlock()
+	}
+	if launchErr := browser.LaunchBrowser(*cfg, dryRun, urlInfo.OpenInBackground); launchErr != nil {
+		slog.Error("Failed to start browser", "error", launchErr)
+	}
+
+	slog.Debug("Time taken evaluating URL and opening browser", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
+}
+
 func handleRuntimeError(err error) {
 	slog.Error("Failed evaluating url", "error", err)
+	stateMu.Lock()
 	lastError = err
+	stateMu.Unlock()
 	C.SetStatusItemError(true)
 }
 
 //export HandleURL
-func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, windowTitle *C.char, openInBackground C.bool) {
+func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, senderPid C.int32_t, openInBackground C.bool) {
 	var opener resolver.OpenerInfo
 
 	if name != nil && bundleId != nil && path != nil {
@@ -415,9 +450,6 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, window
 			Name:     C.GoString(name),
 			BundleID: C.GoString(bundleId),
 			Path:     C.GoString(path),
-		}
-		if windowTitle != nil {
-			opener.WindowTitle = C.GoString(windowTitle)
 		}
 	}
 
@@ -437,6 +469,7 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, window
 	urlListener <- URLInfo{
 		URL:              urlString,
 		Opener:           &opener,
+		SenderPID:        int32(senderPid),
 		OpenInBackground: bool(openInBackground),
 	}
 }
@@ -456,11 +489,6 @@ func QueueWindowDisplay(openWindow int32) {
 func ShowConfigWindow() {
 	slog.Debug("Showing window")
 	window.ShowWindow()
-}
-
-//export WindowDidClose
-func WindowDidClose() {
-	windowClosed <- struct{}{}
 }
 
 //export GetCurrentConfigPath
@@ -512,7 +540,7 @@ func buildUpdateInfoPayload(ui UpdateInfo) map[string]interface{} {
 }
 
 func tearDown() {
-	checkForUpdates()
+	logger.Close()
 	slog.Info("Exiting...")
 	os.Exit(0)
 }

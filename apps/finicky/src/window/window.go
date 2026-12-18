@@ -11,7 +11,10 @@ import (
 	"finicky/rules"
 )
 
-var SaveRulesHandler func(rules.RulesFile)
+var (
+	SaveRulesHandler func(rules.RulesFile)
+	OnWindowClose    func()
+)
 
 func ShowWindow() {
 	C.ShowWindow()
@@ -29,4 +32,11 @@ func GetUIURL() *C.char {
 //export GetAPIToken
 func GetAPIToken() *C.char {
 	return C.CString(apiToken)
+}
+
+//export WindowDidClose
+func WindowDidClose() {
+	if OnWindowClose != nil {
+		OnWindowClose()
+	}
 }

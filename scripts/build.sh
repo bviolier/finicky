@@ -96,6 +96,10 @@ else
     mv apps/finicky/build/Finicky-arm64.app apps/finicky/build/${APP_NAME}
     copy_assets ${APP_NAME}
 
+    # Ad-hoc sign the bundle so Info.plist is bound and Identifier=se.johnste.finicky
+    # (required by macOS Sequoia/Tahoe TCC for Accessibility & App Data permissions).
+    codesign --force --deep --sign - apps/finicky/build/${APP_NAME}
+
     # Replace existing app
     rm -rf /Applications/Finicky.app
     cp -r apps/finicky/build/Finicky.app /Applications/

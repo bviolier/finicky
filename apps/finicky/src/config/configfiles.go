@@ -174,9 +174,10 @@ func (cfw *ConfigFileWatcher) BundleConfig() (string, string, error) {
 	return bundlePath, configPath, nil
 }
 
+var babelInitOnce sync.Once
+
 func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) {
 	startTime := time.Now()
-	slog.Debug("Transforming config with babel")
 
 	// Check if we need to transform (only if it's a .js or .mjs file)
 	ext := filepath.Ext(configPath)
@@ -191,7 +192,25 @@ func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) 
 	}
 	configString := string(configBytes)
 
-	babel.Init(1) // Setup transformers (can be any number > 0)
+	// The only Babel plugin used is transform-named-capturing-groups-regex.
+	// If the config contains no named regex capture groups (`(?<`), skip Babel
+	// completely instead of spinning up goja-babel for a multi-second no-op.
+	if !strings.Contains(configString, "(?<") {
+		slog.Debug("Skipping babel transform (no named regex capture groups)", "path", configPath)
+		return configPath, nil
+	}
+
+	// Check the persistent transform cache BEFORE running Babel.
+	transformedPath := GetTransformedPath(configString)
+	if _, err := os.Stat(transformedPath); err == nil {
+		slog.Debug("Using existing transformed file", "path", transformedPath)
+		return transformedPath, nil
+	}
+
+	slog.Debug("Transforming config with babel")
+	babelInitOnce.Do(func() {
+		babel.Init(1)
+	})
 	res, err := babel.Transform(strings.NewReader(configString), map[string]interface{}{
 		"plugins": []string{
 			"transform-named-capturing-groups-regex",
@@ -206,19 +225,9 @@ func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	resString := string(resBytes)
-
-	// Get a deterministic path for the transformed file
-	transformedPath := GetTransformedPath(configString)
-
-	// Check if transformed file already exists
-	if _, err := os.Stat(transformedPath); err == nil {
-		slog.Debug("Using existing transformed file", "path", transformedPath)
-		return transformedPath, nil
-	}
 
 	// Write to the persistent location
-	err = os.WriteFile(transformedPath, []byte(resString), 0644)
+	err = os.WriteFile(transformedPath, resBytes, 0644)
 	if err != nil {
 		return "", fmt.Errorf("error writing to transform file: %w", err)
 	}

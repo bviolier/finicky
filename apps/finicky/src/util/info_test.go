@@ -5,6 +5,7 @@ package util
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGetSystemInfo(t *testing.T) {
@@ -57,5 +58,42 @@ func TestShortenPath(t *testing.T) {
 		if got := ShortenPath(c.input); got != c.want {
 			t.Errorf("ShortenPath(%q) = %q, want %q", c.input, got, c.want)
 		}
+	}
+}
+
+func TestGetSystemInfo_FastNoDNSBlock(t *testing.T) {
+	// Warm up cache once
+	_ = GetSystemInfo()
+
+	start := time.Now()
+	for i := 0; i < 100; i++ {
+		info := GetSystemInfo()
+		if info["name"] == "" || info["localizedName"] == "" {
+			t.Fatalf("unexpected empty system info: %+v", info)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("100 GetSystemInfo calls took %v, expected <50ms", elapsed)
+	}
+}
+
+func TestGetWindowTitle_InvalidPIDReturnsEmptyPromptly(t *testing.T) {
+	start := time.Now()
+	if got := GetWindowTitle(0); got != "" {
+		t.Errorf("GetWindowTitle(0) = %q, want empty", got)
+	}
+	if got := GetWindowTitle(-1); got != "" {
+		t.Errorf("GetWindowTitle(-1) = %q, want empty", got)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Errorf("GetWindowTitle on invalid PIDs took %v", elapsed)
+	}
+}
+
+func BenchmarkGetSystemInfo(b *testing.B) {
+	_ = GetSystemInfo()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = GetSystemInfo()
 	}
 }

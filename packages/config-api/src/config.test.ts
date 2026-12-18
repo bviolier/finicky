@@ -178,5 +178,63 @@ describe("openUrl", () => {
         expect(result.browser).toMatchObject({ name: expected });
       });
     });
+
+    it("applies extraHandlers after config handlers and before defaultBrowser", () => {
+      const cfg = {
+        defaultBrowser: "Safari",
+        handlers: [{ match: "github.com*", browser: "Firefox" }],
+      };
+      const extra = [
+        { match: "github.com*", browser: "Brave Browser" },
+        { match: "linear.app*", browser: { name: "Google Chrome", profile: "Work" } },
+      ];
+
+      expect(openUrl("https://github.com/org/repo", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
+        name: "Firefox",
+      });
+      expect(openUrl("https://linear.app/team", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
+        name: "Google Chrome",
+        profile: "Work",
+      });
+      expect(openUrl("https://example.com", mockProcessInfo, null, cfg, extra).browser).toMatchObject({
+        name: "Safari",
+      });
+    });
+
+    it("preserves originalUrl when a rewrite mutates url in place", () => {
+      const cfg = {
+        defaultBrowser: "Safari",
+        rewrite: [
+          {
+            match: "*example.com*",
+            url: (u: URL) => {
+              u.searchParams.delete("utm_source");
+              return u;
+            },
+          },
+        ],
+        handlers: [
+          {
+            match: (u: URL, { originalUrl }: { originalUrl?: URL }) =>
+              Boolean(
+                originalUrl?.href.includes("utm_source=1") &&
+                  !u.href.includes("utm_source")
+              ),
+            browser: "Firefox",
+          },
+        ],
+      };
+
+      const res = openUrl(
+        "https://example.com/a?utm_source=1&keep=2",
+        mockProcessInfo,
+        "https://example.com/a?utm_source=1&keep=2",
+        cfg
+      );
+      expect(res.browser).toMatchObject({
+        name: "Firefox",
+        url: "https://example.com/a?keep=2",
+      });
+    });
   });
 });

@@ -9,11 +9,50 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
-var memLog *bytes.Buffer
-var file *os.File
+const maxMemLogBytes = 256 * 1024
+
+// boundedBuffer is a thread-safe, size-capped buffer used only to hold early
+// startup logs until SetupFile runs.
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= b.max {
+		b.buf.Reset()
+		b.buf.Write(p[len(p)-b.max:])
+		return len(p), nil
+	}
+	if b.buf.Len()+len(p) > b.max {
+		drop := b.buf.Len() + len(p) - b.max
+		b.buf.Next(drop)
+	}
+	b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) Drain() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	b.buf.Reset()
+	return out
+}
+
+var (
+	loggerMu sync.Mutex
+	memLog   *boundedBuffer
+	file     *os.File
+)
 
 // windowWriter implements io.Writer to send logs to the window
 type windowWriter struct{}
@@ -47,23 +86,33 @@ func createHandler(writer io.Writer) slog.Handler {
 
 // Setup initializes the logger with basic configuration
 func Setup() {
-	// Start with in-memory logging
-	memLog = &bytes.Buffer{}
+	loggerMu.Lock()
+	memLog = &boundedBuffer{max: maxMemLogBytes}
 	multiWriter := io.MultiWriter(memLog, os.Stdout, &windowWriter{})
+	loggerMu.Unlock()
 
-	// Set the default logger
 	slog.SetDefault(slog.New(createHandler(multiWriter)))
 }
 
-// SetupFile configures file logging if enabled
+// SetupFile configures file logging if enabled and releases the temporary
+// in-memory startup buffer so long-running processes do not leak memory.
 func SetupFile(shouldLog bool) error {
 	slog.Debug("Setting up file logging", "shouldLog", shouldLog)
 	if shouldLog {
 		slog.Warn("Logging requests to disk. Logs may include sensitive information. Disable this by setting logRequests: false.")
 	}
 
+	loggerMu.Lock()
+	defer loggerMu.Unlock()
+
 	if !shouldLog {
-		// FIXME: We should recreate the logger if the file logging options has been changed while the app is running
+		if file != nil {
+			file.Close()
+			file = nil
+		}
+		memLog = nil
+		multiWriter := io.MultiWriter(os.Stdout, &windowWriter{})
+		slog.SetDefault(slog.New(createHandler(multiWriter)))
 		return nil
 	}
 
@@ -73,38 +122,46 @@ func SetupFile(shouldLog bool) error {
 	}
 
 	logDir := filepath.Join(homeDir, "Library", "Logs", "Finicky")
-	err = os.MkdirAll(logDir, 0755) // Create directory if it doesn't exist
-	if err != nil {
+	if err := os.MkdirAll(logDir, 0755); err != nil {
 		return fmt.Errorf("failed to create log directory: %v", err)
 	}
 
 	currentTime := time.Now().Format("2006-01-02_15-04-05.000")
 	logFile := filepath.Join(logDir, fmt.Sprintf("Finicky_%s.log", currentTime))
 
-	file, err = os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	newFile, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %v", err)
 	}
 
-	slog.Info("Log file created", "path", logFile)
+	if file != nil {
+		file.Close()
+	}
+	file = newFile
 
-	// Write buffered logs to file
-	if _, err := file.Write(memLog.Bytes()); err != nil {
-		return fmt.Errorf("failed to write buffered logs: %v", err)
+	if memLog != nil {
+		buffered := memLog.Drain()
+		memLog = nil
+		if len(buffered) > 0 {
+			if _, err := file.Write(buffered); err != nil {
+				return fmt.Errorf("failed to write buffered logs: %v", err)
+			}
+		}
 	}
 
-	// Update writer to include file while preserving window writer
-	multiWriter := io.MultiWriter(file, memLog, os.Stdout, &windowWriter{})
-
-	// Update the default logger
+	multiWriter := io.MultiWriter(file, os.Stdout, &windowWriter{})
 	slog.SetDefault(slog.New(createHandler(multiWriter)))
+	slog.Info("Log file created", "path", logFile)
 	return nil
 }
 
 // Close properly closes the logger and any open file handles
 func Close() {
 	slog.Info("Application closed!")
+	loggerMu.Lock()
+	defer loggerMu.Unlock()
 	if file != nil {
 		file.Close()
+		file = nil
 	}
 }

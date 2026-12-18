@@ -1,6 +1,11 @@
 package version
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 func TestIsUpdateAvailable(t *testing.T) {
 	tests := []struct {
@@ -31,5 +36,47 @@ func TestIsUpdateAvailable(t *testing.T) {
 				t.Errorf("isUpdateAvailable() = %v, want %v", got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestGetCurrentVersion_XMLPlistAndCached(t *testing.T) {
+	dir := t.TempDir()
+	plistPath := filepath.Join(dir, "Info.plist")
+	plist := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Finicky</string>
+  <key>CFBundleVersion</key><string>4.9.1-test</string>
+</dict></plist>`
+	if err := os.WriteFile(plistPath, []byte(plist), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BUNDLE_PATH", plistPath)
+
+	if got := GetCurrentVersion(); got != "4.9.1-test" {
+		t.Fatalf("GetCurrentVersion() = %q, want 4.9.1-test", got)
+	}
+
+	start := time.Now()
+	for i := 0; i < 1000; i++ {
+		if got := GetCurrentVersion(); got != "4.9.1-test" {
+			t.Fatalf("cached GetCurrentVersion() = %q", got)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("1000 cached GetCurrentVersion calls took %v, expected <50ms", elapsed)
+	}
+}
+
+func BenchmarkGetCurrentVersion(b *testing.B) {
+	dir := b.TempDir()
+	plistPath := filepath.Join(dir, "Info.plist")
+	plist := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleVersion</key><string>4.9.1</string></dict></plist>`
+	_ = os.WriteFile(plistPath, []byte(plist), 0644)
+	b.Setenv("BUNDLE_PATH", plistPath)
+	_ = GetCurrentVersion()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = GetCurrentVersion()
 	}
 }

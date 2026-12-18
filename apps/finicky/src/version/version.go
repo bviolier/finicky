@@ -2,6 +2,7 @@ package version
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"finicky/util"
@@ -95,6 +97,53 @@ func setLastUpdateCheck(info UpdateCheckInfo) {
 	}
 }
 
+var (
+	versionCacheMu    sync.RWMutex
+	cachedVersionPath string
+	cachedVersionVal  string
+)
+
+// readBundleVersionFromXML parses CFBundleVersion directly from an XML Info.plist
+// without spawning an external `defaults` subprocess.
+func readBundleVersionFromXML(plistPath string) (string, bool) {
+	data, err := os.ReadFile(plistPath)
+	if err != nil {
+		return "", false
+	}
+	dec := xml.NewDecoder(strings.NewReader(string(data)))
+	expectValue := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch se.Name.Local {
+		case "key":
+			var key string
+			if err := dec.DecodeElement(&key, &se); err == nil {
+				expectValue = (key == "CFBundleVersion")
+			}
+		case "string":
+			if expectValue {
+				var val string
+				if err := dec.DecodeElement(&val, &se); err == nil {
+					return strings.TrimSpace(val), true
+				}
+				return "", false
+			}
+		default:
+			if expectValue {
+				expectValue = false
+			}
+		}
+	}
+	return "", false
+}
+
 func GetCurrentVersion() string {
 	// Get the bundle path
 	bundlePath := os.Getenv("BUNDLE_PATH")
@@ -108,22 +157,38 @@ func GetCurrentVersion() string {
 		bundlePath = filepath.Join(filepath.Dir(execPath), "..", "Info.plist")
 	}
 
-	// Read and parse Info.plist
-	cmd := exec.Command("defaults", "read", bundlePath, "CFBundleVersion")
-	output, err := cmd.Output()
-	if err != nil {
-		slog.Error("Error reading version from Info.plist", "error", err)
-		return ""
+	versionCacheMu.RLock()
+	if cachedVersionPath == bundlePath && cachedVersionVal != "" {
+		v := cachedVersionVal
+		versionCacheMu.RUnlock()
+		return v
+	}
+	versionCacheMu.RUnlock()
+
+	var ver string
+	if xmlVer, ok := readBundleVersionFromXML(bundlePath); ok {
+		ver = xmlVer
+	} else {
+		// Fallback for binary plists (or bundle dir passed via BUNDLE_PATH)
+		cmd := exec.Command("defaults", "read", bundlePath, "CFBundleVersion")
+		output, err := cmd.Output()
+		if err != nil {
+			slog.Error("Error reading version from Info.plist", "error", err)
+			return ""
+		}
+		ver = strings.TrimSpace(string(output))
 	}
 
-	version := strings.TrimSpace(string(output))
-
-	if version == "" {
+	if ver == "" {
 		slog.Error("Could not determine current version")
 		return "dev"
 	}
 
-	return version
+	versionCacheMu.Lock()
+	cachedVersionPath = bundlePath
+	cachedVersionVal = ver
+	versionCacheMu.Unlock()
+	return ver
 }
 
 func checkForUpdates() (releaseInfo *ReleaseInfo) {
